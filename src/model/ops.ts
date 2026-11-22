@@ -13,12 +13,15 @@ import {
   type CaptionStyle,
   type Clip,
   type Crop,
+  type DenoiseLevel,
   type ProjectDoc,
   type TextOverlay,
   type Ticks,
   type Track,
   type TrackKind,
   type Transform,
+  type TransitionDirection,
+  type TransitionKind,
 } from './types';
 
 export const DEFAULT_IMAGE_SEC = 3;
@@ -26,11 +29,82 @@ export const DEFAULT_TEXT_SEC = 3;
 export const MAX_TRANSITION_SEC = 2;
 export const MAX_TEXT_LENGTH = 500;
 export const MAX_IMAGE_SEC = 3600;
+export const MIN_SPEED = 0.1;
+export const MAX_SPEED = 10;
+/** +12 dB. */
+export const MAX_GAIN = 10 ** (12 / 20);
+export const DEFAULT_FREEZE_SEC = 3;
+export const MAX_FREEZE_SEC = 600;
+
+export const TRANSITION_KINDS: readonly TransitionKind[] = ['crossfade', 'dipBlack', 'dipWhite', 'slide', 'push', 'wipe'];
+export const TRANSITION_DIRECTIONS: readonly TransitionDirection[] = ['left', 'right', 'up', 'down'];
+/** Transitions whose motion has a direction. */
+export const transitionHasDirection = (k: TransitionKind): boolean => k === 'slide' || k === 'push' || k === 'wipe';
+
+export const DEFAULT_TRANSFORM: Transform = { x: 0.5, y: 0.5, scale: 1, rotation: 0, flipH: false, flipV: false };
+
+/** Every clip field except identity, placement and source range, at its default. */
+export function clipDefaults(): Omit<Clip, 'id' | 'trackId' | 'assetId' | 'startTicks' | 'inTicks' | 'outTicks'> {
+  return {
+    speed: 1,
+    keepPitch: true,
+    freezeTicks: null,
+    reversed: false,
+    transform: { ...DEFAULT_TRANSFORM },
+    crop: { left: 0, top: 0, right: 0, bottom: 0 },
+    opacity: 1,
+    videoFadeInTicks: 0,
+    videoFadeOutTicks: 0,
+    volume: 1,
+    muted: false,
+    fadeInTicks: 0,
+    fadeOutTicks: 0,
+    denoise: 0,
+    audioDetached: false,
+    audioOnly: false,
+    detachedFrom: null,
+    transitionIn: null,
+  };
+}
+
+type ClipIdentity = Pick<Clip, 'id' | 'trackId' | 'assetId' | 'startTicks' | 'inTicks' | 'outTicks'>;
+
+/**
+ * A complete clip: identity and placement, then every other field (defaults, then `overrides`).
+ * Keys come out in the same order the project file schema uses, so saved and reloaded clips
+ * serialise identically.
+ */
+export function makeClip(identity: ClipIdentity, overrides: Partial<Clip> = {}): Clip {
+  const { id, trackId, assetId, startTicks, inTicks, outTicks } = identity;
+  return { id, trackId, assetId, startTicks, inTicks, outTicks, ...clipDefaults(), ...overrides };
+}
+
+/** Source positions are kept to a micro-tick so repeated edits never drift. */
+const r6 = (v: number): number => Math.round(v * 1e6) / 1e6;
 
 // ───────────────────────────── basic queries ─────────────────────────────
 
-export const clipDuration = (c: Clip): Ticks => c.outTicks - c.inTicks;
+export const clipDuration = (c: Clip): Ticks => c.freezeTicks ?? Math.max(1, Math.round((c.outTicks - c.inTicks) / c.speed));
 export const clipEnd = (c: Clip): Ticks => c.startTicks + clipDuration(c);
+
+/**
+ * Source position (source ticks) shown at timeline offset `k` (0..duration) of a clip.
+ * Reversed clips run from `outTicks` down to `inTicks`; freeze frames always show `inTicks`.
+ */
+export function sourceAt(c: Clip, k: number): number {
+  if (c.freezeTicks !== null) return c.inTicks;
+  return c.reversed ? r6(c.outTicks - k * c.speed) : r6(c.inTicks + k * c.speed);
+}
+
+/**
+ * Re-derive the free source point so the clip lasts exactly `len` timeline ticks, keeping the
+ * `keep` end fixed. Deriving from one end each time means rounding can never accumulate.
+ */
+function withLength(c: Clip, len: Ticks, keep: 'in' | 'out'): Clip {
+  if (c.freezeTicks !== null) return { ...c, freezeTicks: len };
+  if (keep === 'in') return { ...c, outTicks: r6(c.inTicks + len * c.speed) };
+  return { ...c, inTicks: Math.max(0, r6(c.outTicks - len * c.speed)) };
+}
 
 export function getClip(doc: ProjectDoc, id: string): Clip {
   const c = doc.clips.find((x) => x.id === id);
@@ -52,6 +126,16 @@ export function getTrack(doc: ProjectDoc, id: string): Track {
 
 export function trackKindFor(kind: AssetKind): TrackKind {
   return kind === 'audio' ? 'audio' : 'video';
+}
+
+/** The kind of track a clip belongs on (detached audio of a video goes on an audio track). */
+export function clipTrackKind(doc: ProjectDoc, clip: Clip): TrackKind {
+  return clip.audioOnly ? 'audio' : trackKindFor(getAsset(doc, clip.assetId).kind);
+}
+
+/** True when nothing on the track (except `excludeIds`) overlaps [start, end). */
+export function isFree(doc: ProjectDoc, trackId: string, start: Ticks, end: Ticks, excludeIds?: ReadonlySet<string>): boolean {
+  return trackClips(doc, trackId).every((c) => excludeIds?.has(c.id) || clipEnd(c) <= start || c.startTicks >= end);
 }
 
 export function sortedTracks(doc: ProjectDoc): Track[] {
@@ -116,20 +200,28 @@ export function snapTo(t: Ticks, candidates: readonly Ticks[], threshold: number
 export function layoutProblem(clips: Clip[]): string | null {
   for (let i = 0; i < clips.length; i++) {
     const c = clips[i];
-    if (!isTick(c.startTicks) || !isTick(c.inTicks) || !isTick(c.outTicks)) return 'Timing must be whole frames.';
+    if (!isTick(c.startTicks)) return 'Timing must be whole frames.';
+    if (!Number.isFinite(c.inTicks) || !Number.isFinite(c.outTicks) || c.inTicks < 0) return 'Source points must be numbers.';
     if (c.outTicks <= c.inTicks) return 'A clip must be at least one frame long.';
+    if (c.freezeTicks !== null) {
+      if (!isTick(c.freezeTicks) || c.freezeTicks < 1) return 'A freeze frame must be at least one frame long.';
+    } else {
+      if (!(c.speed >= MIN_SPEED - 1e-9 && c.speed <= MAX_SPEED + 1e-9)) return `Speed must be between ${MIN_SPEED}× and ${MAX_SPEED}×.`;
+      const len = (c.outTicks - c.inTicks) / c.speed;
+      if (Math.round(len) < 1 || Math.abs(len - Math.round(len)) > 1e-3) return 'Timing must be whole frames.';
+    }
     if (i === 0) {
-      if (c.transitionIn) return 'The first clip on a track cannot have a crossfade.';
+      if (c.transitionIn) return 'The first clip on a track cannot have a transition.';
       continue;
     }
     const prev = clips[i - 1];
     const overlap = clipEnd(prev) - c.startTicks;
     const d = c.transitionIn?.durationTicks ?? 0;
     if (d > 0) {
-      if (overlap !== d) return 'A crossfade must overlap the previous clip exactly.';
-      if (d >= clipDuration(prev) || d >= clipDuration(c)) return 'A crossfade must be shorter than both clips.';
+      if (overlap !== d) return 'A transition must overlap the previous clip exactly.';
+      if (d >= clipDuration(prev) || d >= clipDuration(c)) return 'A transition must be shorter than both clips.';
       const prevD = prev.transitionIn?.durationTicks ?? 0;
-      if (prevD + d > clipDuration(prev)) return 'Crossfades on the same clip cannot overlap each other.';
+      if (prevD + d > clipDuration(prev)) return 'Transitions on the same clip cannot overlap each other.';
     } else if (overlap > 0) {
       return 'Clips on the same track cannot overlap.';
     }
@@ -205,13 +297,19 @@ function detach(doc: ProjectDoc, clipId: string): ProjectDoc {
   return updates.length ? replaceClips(doc, updates) : doc;
 }
 
+function clampPair(a: Ticks, b: Ticks, dur: Ticks): [Ticks, Ticks] {
+  const x = Math.min(a, dur);
+  let y = Math.min(b, dur);
+  if (x + y > dur) y = Math.max(0, dur - x);
+  return [x, y];
+}
+
 function clampFades(c: Clip): Clip {
   const dur = clipDuration(c);
-  let fadeIn = Math.min(c.fadeInTicks, dur);
-  let fadeOut = Math.min(c.fadeOutTicks, dur);
-  if (fadeIn + fadeOut > dur) fadeOut = Math.max(0, dur - fadeIn);
-  if (fadeIn === c.fadeInTicks && fadeOut === c.fadeOutTicks) return c;
-  return { ...c, fadeInTicks: fadeIn, fadeOutTicks: fadeOut };
+  const [fadeIn, fadeOut] = clampPair(c.fadeInTicks, c.fadeOutTicks, dur);
+  const [vIn, vOut] = clampPair(c.videoFadeInTicks, c.videoFadeOutTicks, dur);
+  if (fadeIn === c.fadeInTicks && fadeOut === c.fadeOutTicks && vIn === c.videoFadeInTicks && vOut === c.videoFadeOutTicks) return c;
+  return { ...c, fadeInTicks: fadeIn, fadeOutTicks: fadeOut, videoFadeInTicks: vIn, videoFadeOutTicks: vOut };
 }
 
 function sourceLimit(doc: ProjectDoc, clip: Clip): Ticks {
@@ -249,32 +347,17 @@ export function addClip(doc: ProjectDoc, assetId: string, opts: AddClipOptions =
   if (dur < 1) throw new EditError('This media is shorter than one frame at the project frame rate.');
   const desired = opts.atTicks ?? trackClips(working, trackId).reduce((m, c) => Math.max(m, clipEnd(c)), 0);
   const start = resolveStart(working, trackId, dur, desired);
-  const clip: Clip = {
-    id: newId('clip'),
-    trackId,
-    assetId,
-    startTicks: start,
-    inTicks: 0,
-    outTicks: dur,
-    transform: { x: 0.5, y: 0.5, scale: 1 },
-    crop: { left: 0, top: 0, right: 0, bottom: 0 },
-    volume: 1,
-    muted: false,
-    fadeInTicks: 0,
-    fadeOutTicks: 0,
-    transitionIn: null,
-  };
+  const clip: Clip = makeClip({ id: newId('clip'), trackId, assetId, startTicks: start, inTicks: 0, outTicks: dur });
   const next = finalize({ ...working, clips: [...working.clips, clip] }, [trackId]);
   return { doc: next, clipId: clip.id };
 }
 
-/** Move a clip to a new start (and optionally another track of the same kind). Crossfades attached to it are removed. */
+/** Move a clip to a new start (and optionally another track of the same kind). Transitions attached to it are removed. */
 export function moveClip(doc: ProjectDoc, clipId: string, desiredStart: Ticks, targetTrackId?: string): ProjectDoc {
   const clip = getClip(doc, clipId);
   const target = targetTrackId ?? clip.trackId;
-  const asset = getAsset(doc, clip.assetId);
   const track = getTrack(doc, target);
-  if (track.kind !== trackKindFor(asset.kind)) {
+  if (track.kind !== clipTrackKind(doc, clip)) {
     throw new EditError(track.kind === 'audio' ? 'Video clips cannot go on an audio track.' : 'Audio clips cannot go on a video track.');
   }
   if (target === clip.trackId && Math.max(0, Math.round(desiredStart)) === clip.startTicks) return doc;
@@ -288,7 +371,7 @@ export function moveClip(doc: ProjectDoc, clipId: string, desiredStart: Ticks, t
 export function nudgeClip(doc: ProjectDoc, clipId: string, delta: Ticks): ProjectDoc {
   const clip = getClip(doc, clipId);
   if (clip.transitionIn || follower(doc, clip)) {
-    throw new EditError('This clip is joined by a crossfade. Remove the crossfade before nudging it.');
+    throw new EditError('This clip is joined by a transition. Remove the transition before nudging it.');
   }
   const { prev, next } = neighbors(doc, clip);
   const min = prev ? clipEnd(prev) : 0;
@@ -298,31 +381,41 @@ export function nudgeClip(doc: ProjectDoc, clipId: string, delta: Ticks): Projec
   return finalize(replaceClips(doc, [{ ...clip, startTicks: start }]), [clip.trackId]);
 }
 
-/** Move the clip's left edge on the timeline (adjusting the source in-point by the same amount). */
+/**
+ * Move the clip's left edge on the timeline. The source point under that edge moves with it:
+ * the in-point normally, the out-point for a reversed clip; a freeze frame just gets longer/shorter.
+ */
 export function trimClipStart(doc: ProjectDoc, clipId: string, newStart: Ticks): ProjectDoc {
   const clip = getClip(doc, clipId);
-  if (clip.transitionIn) throw new EditError('This edge is joined by a crossfade. Remove the crossfade to trim it.');
+  if (clip.transitionIn) throw new EditError('This edge is joined by a transition. Remove the transition to trim it.');
   const { prev } = neighbors(doc, clip);
-  const minStart = Math.max(prev ? clipEnd(prev) : 0, clip.startTicks - clip.inTicks);
-  const maxStart = clipEnd(clip) - 1;
+  const end = clipEnd(clip);
+  let extend: number;
+  if (clip.freezeTicks !== null) extend = Math.max(0, MAX_FREEZE_SEC * doc.project.fps - clip.freezeTicks);
+  else if (clip.reversed) extend = Math.floor((sourceLimit(doc, clip) - clip.outTicks) / clip.speed + 1e-6);
+  else extend = Math.floor(clip.inTicks / clip.speed + 1e-6);
+  const minStart = Math.max(prev ? clipEnd(prev) : 0, clip.startTicks - extend);
+  const maxStart = end - 1;
   const start = Math.min(Math.max(Math.round(newStart), minStart), maxStart);
   if (start === clip.startTicks) return doc;
-  const delta = start - clip.startTicks;
-  const updated = clampFades({ ...clip, startTicks: start, inTicks: clip.inTicks + delta });
+  const updated = clampFades(withLength({ ...clip, startTicks: start }, end - start, clip.reversed ? 'in' : 'out'));
   return finalize(replaceClips(doc, [updated]), [clip.trackId]);
 }
 
-/** Move the clip's right edge on the timeline (adjusting the source out-point). */
+/** Move the clip's right edge on the timeline (adjusting the source point under that edge). */
 export function trimClipEnd(doc: ProjectDoc, clipId: string, newEnd: Ticks): ProjectDoc {
   const clip = getClip(doc, clipId);
-  if (follower(doc, clip)) throw new EditError('This edge is joined by a crossfade. Remove the crossfade to trim it.');
+  if (follower(doc, clip)) throw new EditError('This edge is joined by a transition. Remove the transition to trim it.');
   const { next } = neighbors(doc, clip);
-  const limit = sourceLimit(doc, clip);
-  const maxEnd = Math.min(next ? next.startTicks : Number.MAX_SAFE_INTEGER, clip.startTicks + (limit - clip.inTicks));
+  let maxLen: number;
+  if (clip.freezeTicks !== null) maxLen = MAX_FREEZE_SEC * doc.project.fps;
+  else if (clip.reversed) maxLen = Math.floor(clip.outTicks / clip.speed + 1e-6);
+  else maxLen = Math.floor((sourceLimit(doc, clip) - clip.inTicks) / clip.speed + 1e-6);
+  const maxEnd = Math.min(next ? next.startTicks : Number.MAX_SAFE_INTEGER, clip.startTicks + maxLen);
   const minEnd = clip.startTicks + 1;
   const end = Math.min(Math.max(Math.round(newEnd), minEnd), maxEnd);
   if (end === clipEnd(clip)) return doc;
-  const updated = clampFades({ ...clip, outTicks: clip.inTicks + (end - clip.startTicks) });
+  const updated = clampFades(withLength(clip, end - clip.startTicks, clip.reversed ? 'out' : 'in'));
   return finalize(replaceClips(doc, [updated]), [clip.trackId]);
 }
 
@@ -344,18 +437,31 @@ export function endWithVideo(doc: ProjectDoc, clipId: string): ProjectDoc {
   return trimClipEnd(doc, clipId, end);
 }
 
-/** Set exact source in/out points (in source ticks) keeping the timeline start. */
+/**
+ * Set exact source in/out points (whole source ticks) keeping the timeline start. At a speed other
+ * than 1× the out point is nudged so the clip lasts a whole number of frames. For a freeze frame the
+ * in point picks the frame shown.
+ */
 export function setClipSource(doc: ProjectDoc, clipId: string, inTicks: Ticks, outTicks: Ticks): ProjectDoc {
   const clip = getClip(doc, clipId);
   if (!isTick(inTicks) || !isTick(outTicks)) throw new EditError('In and out points must be whole frames.');
-  if (outTicks <= inTicks) throw new EditError('The out point must come after the in point.');
   const limit = sourceLimit(doc, clip);
-  if (outTicks > limit) throw new EditError('The out point is past the end of the source media.');
-  if (inTicks === clip.inTicks && outTicks === clip.outTicks) return doc;
-  if (outTicks - inTicks !== clipDuration(clip) && follower(doc, clip)) {
-    throw new EditError('The clip end is joined by a crossfade. Remove the crossfade to change its length.');
+  let updated: Clip;
+  if (clip.freezeTicks !== null) {
+    if (inTicks >= limit) throw new EditError('That frame is past the end of the source media.');
+    if (inTicks === clip.inTicks) return doc;
+    updated = { ...clip, inTicks, outTicks: inTicks + 1 };
+  } else {
+    if (outTicks <= inTicks) throw new EditError('The out point must come after the in point.');
+    if (outTicks > limit) throw new EditError('The out point is past the end of the source media.');
+    let len = Math.max(1, Math.round((outTicks - inTicks) / clip.speed));
+    while (len > 1 && inTicks + len * clip.speed > limit + 1e-6) len--;
+    updated = clampFades({ ...clip, inTicks, outTicks: r6(inTicks + len * clip.speed) });
+    if (updated.inTicks === clip.inTicks && updated.outTicks === clip.outTicks) return doc;
   }
-  const updated = clampFades({ ...clip, inTicks, outTicks });
+  if (clipDuration(updated) !== clipDuration(clip) && follower(doc, clip)) {
+    throw new EditError('The clip end is joined by a transition. Remove the transition to change its length.');
+  }
   try {
     return finalize(replaceClips(doc, [updated]), [clip.trackId]);
   } catch (e) {
@@ -368,21 +474,22 @@ export function splitClip(doc: ProjectDoc, clipId: string, at: Ticks): { doc: Pr
   const clip = getClip(doc, clipId);
   if (!(at > clip.startTicks && at < clipEnd(clip))) throw new EditError('Move the playhead inside the clip to split it.');
   if (clip.transitionIn && at < clip.startTicks + clip.transitionIn.durationTicks) {
-    throw new EditError('Cannot split inside a crossfade.');
+    throw new EditError('Cannot split inside a transition.');
   }
   const f = follower(doc, clip);
   if (f && f.transitionIn && at > clipEnd(clip) - f.transitionIn.durationTicks) {
-    throw new EditError('Cannot split inside a crossfade.');
+    throw new EditError('Cannot split inside a transition.');
   }
   const offset = at - clip.startTicks;
-  const left = clampFades({ ...clip, outTicks: clip.inTicks + offset, fadeOutTicks: 0 });
+  const total = clipDuration(clip);
+  // The left part keeps the source end it starts from; the right part keeps the end it finishes on.
+  const leftKeep = clip.reversed ? 'out' : 'in';
+  const rightKeep = clip.reversed ? 'in' : 'out';
+  const left = clampFades({ ...withLength(clip, offset, leftKeep), fadeOutTicks: 0, videoFadeOutTicks: 0 });
   const right = clampFades({
-    ...clip,
-    id: newId('clip'),
-    startTicks: at,
-    inTicks: clip.inTicks + offset,
-    transitionIn: null,
+    ...withLength({ ...clip, id: newId('clip'), startTicks: at, transitionIn: null }, total - offset, rightKeep),
     fadeInTicks: 0,
+    videoFadeInTicks: 0,
   });
   const next = { ...doc, clips: [...doc.clips.map((c) => (c.id === clip.id ? left : c)), right] };
   return { doc: finalize(next, [clip.trackId]), rightId: right.id };
@@ -414,8 +521,14 @@ export function splitAt(doc: ProjectDoc, at: Ticks, clipIds?: readonly string[])
       if (!(e instanceof EditError)) throw e;
     }
   }
-  if (!created.length) throw new EditError('The clips under the playhead cannot be split here (inside a crossfade).');
+  if (!created.length) throw new EditError('The clips under the playhead cannot be split here (inside a transition).');
   return { doc: working, created };
+}
+
+/** Detached audio whose video clip is gone becomes ordinary, independent audio. */
+function forgetDetachedFrom(doc: ProjectDoc, removed: ReadonlySet<string>): ProjectDoc {
+  if (!doc.clips.some((c) => c.detachedFrom && removed.has(c.detachedFrom))) return doc;
+  return { ...doc, clips: doc.clips.map((c) => (c.detachedFrom && removed.has(c.detachedFrom) ? { ...c, detachedFrom: null } : c)) };
 }
 
 export function deleteClips(doc: ProjectDoc, ids: readonly string[]): ProjectDoc {
@@ -428,7 +541,7 @@ export function deleteClips(doc: ProjectDoc, ids: readonly string[]): ProjectDoc
     working = detach(working, id);
     working = { ...working, clips: working.clips.filter((c) => c.id !== id) };
   }
-  return working === doc ? doc : finalize(working, tracks);
+  return working === doc ? doc : finalize(forgetDetachedFrom(working, new Set(ids)), tracks);
 }
 
 /** Delete a clip and pull everything after it on the same track left to close the hole it leaves. */
@@ -448,7 +561,7 @@ export function rippleDelete(doc: ProjectDoc, clipId: string): ProjectDoc {
   }));
   const remaining = doc.clips.filter((c) => c.id !== clipId);
   const map = new Map(shifted.map((c) => [c.id, c]));
-  return finalize({ ...doc, clips: remaining.map((c) => map.get(c.id) ?? c) }, [clip.trackId]);
+  return finalize(forgetDetachedFrom({ ...doc, clips: remaining.map((c) => map.get(c.id) ?? c) }, new Set([clipId])), [clip.trackId]);
 }
 
 /** Close every gap on the given tracks (all video/audio tracks when omitted), keeping crossfades. */
@@ -480,39 +593,87 @@ function shiftFrom(doc: ProjectDoc, fromClip: Clip, delta: Ticks): ProjectDoc {
   return replaceClips(doc, moved);
 }
 
+export interface TransitionStyle {
+  kind: TransitionKind;
+  direction: TransitionDirection;
+}
+
 /**
- * Add, change or remove (durationTicks = 0) the crossfade into `clipId` from the previous clip on
+ * Add, change or remove (durationTicks = 0) the transition into `clipId` from the previous clip on
  * its track. The clip and everything after it shift so the two clips overlap by exactly the duration.
+ * `style` picks the kind and direction (defaults: the current ones, else a crossfade).
  */
-export function setTransition(doc: ProjectDoc, clipId: string, durationTicks: Ticks): ProjectDoc {
+export function setTransition(doc: ProjectDoc, clipId: string, durationTicks: Ticks, style: Partial<TransitionStyle> = {}): ProjectDoc {
   const clip = getClip(doc, clipId);
-  if (!isTick(durationTicks)) throw new EditError('Crossfade length must be a whole number of frames.');
+  if (!isTick(durationTicks)) throw new EditError('Transition length must be a whole number of frames.');
   const current = clip.transitionIn?.durationTicks ?? 0;
-  if (durationTicks === current) return doc;
+  const kind = style.kind ?? clip.transitionIn?.kind ?? 'crossfade';
+  const direction = style.direction ?? clip.transitionIn?.direction ?? 'left';
+  if (!TRANSITION_KINDS.includes(kind)) throw new EditError('Unknown transition.');
+  if (!TRANSITION_DIRECTIONS.includes(direction)) throw new EditError('Unknown transition direction.');
+  if (durationTicks === current && (durationTicks === 0 || (clip.transitionIn!.kind === kind && clip.transitionIn!.direction === direction))) return doc;
   const { prev } = neighbors(doc, clip);
   if (durationTicks > 0) {
-    if (!prev) throw new EditError('A crossfade needs a clip right before this one on the same track.');
+    if (!prev) throw new EditError('A transition needs a clip right before this one on the same track.');
     if (current === 0 && clipEnd(prev) !== clip.startTicks) {
-      throw new EditError('The clips must touch to crossfade. Use “Remove gaps” or move the clip next to the previous one.');
+      throw new EditError('The clips must touch for a transition. Use “Remove gaps” or move the clip next to the previous one.');
     }
+    if (kind !== 'crossfade' && getTrack(doc, clip.trackId).kind === 'audio') throw new EditError('Audio clips can only crossfade.');
     const maxD = MAX_TRANSITION_SEC * doc.project.fps;
-    if (durationTicks > maxD) throw new EditError(`A crossfade can be at most ${MAX_TRANSITION_SEC} seconds.`);
+    if (durationTicks > maxD) throw new EditError(`A transition can be at most ${MAX_TRANSITION_SEC} seconds.`);
+    if ((kind === 'dipBlack' || kind === 'dipWhite') && durationTicks < 2) throw new EditError('A dip transition needs at least 2 frames.');
     const prevD = prev.transitionIn?.durationTicks ?? 0;
     const f = follower(doc, clip);
     const followD = f?.transitionIn?.durationTicks ?? 0;
     if (durationTicks >= clipDuration(prev) || durationTicks >= clipDuration(clip)) {
-      throw new EditError('The crossfade must be shorter than both clips.');
+      throw new EditError('The transition must be shorter than both clips.');
     }
     if (durationTicks + prevD > clipDuration(prev) || durationTicks + followD > clipDuration(clip)) {
-      throw new EditError('That crossfade would overlap another crossfade on the same clip.');
+      throw new EditError('That transition would overlap another transition on the same clip.');
     }
   }
   const shifted = shiftFrom(doc, clip, -(durationTicks - current));
   const updated: Clip = {
     ...getClip(shifted, clipId),
-    transitionIn: durationTicks > 0 ? { kind: 'crossfade', durationTicks } : null,
+    transitionIn: durationTicks > 0 ? { kind, durationTicks, direction } : null,
   };
   return finalize(replaceClips(shifted, [updated]), [clip.trackId]);
+}
+
+/**
+ * Put the same transition on every cut of a track where the clips touch. Cuts that can't take it
+ * (gaps, clips too short) are skipped and counted.
+ */
+export function applyTransitionToTrack(
+  doc: ProjectDoc,
+  trackId: string,
+  durationTicks: Ticks,
+  style: TransitionStyle,
+): { doc: ProjectDoc; applied: number; skipped: number } {
+  getTrack(doc, trackId);
+  let working = doc;
+  let applied = 0;
+  let skipped = 0;
+  const ids = trackClips(doc, trackId).map((c) => c.id);
+  for (let i = 1; i < ids.length; i++) {
+    const list = trackClips(working, trackId);
+    const idx = list.findIndex((c) => c.id === ids[i]);
+    const c = list[idx];
+    const prev = list[idx - 1];
+    if (!c || !prev) continue;
+    if (!c.transitionIn && clipEnd(prev) !== c.startTicks) {
+      skipped++;
+      continue;
+    }
+    try {
+      working = setTransition(working, c.id, durationTicks, style);
+      applied++;
+    } catch (e) {
+      if (!(e instanceof EditError)) throw e;
+      skipped++;
+    }
+  }
+  return { doc: working, applied, skipped };
 }
 
 /** Swap a clip with its neighbour on the same track (keyboard alternative to dragging). */
@@ -550,19 +711,43 @@ const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFi
 export interface ClipPatch {
   transform?: Partial<Transform>;
   crop?: Partial<Crop>;
+  opacity?: number;
+  videoFadeInTicks?: Ticks;
+  videoFadeOutTicks?: Ticks;
   volume?: number;
   muted?: boolean;
   fadeInTicks?: Ticks;
   fadeOutTicks?: Ticks;
+  keepPitch?: boolean;
+  denoise?: DenoiseLevel;
 }
+
+/** Normalise degrees to [-180, 180). */
+export const normalizeDegrees = (d: number): number => ((((d + 180) % 360) + 360) % 360) - 180;
 
 export function updateClip(doc: ProjectDoc, clipId: string, patch: ClipPatch): ProjectDoc {
   const clip = getClip(doc, clipId);
   const next: Clip = { ...clip };
   if (patch.transform) {
     const t = { ...clip.transform, ...patch.transform };
-    if (![t.x, t.y, t.scale].every(finite)) throw new EditError('Position and scale must be numbers.');
-    next.transform = { x: clamp(t.x, -1, 2), y: clamp(t.y, -1, 2), scale: clamp(t.scale, 0.05, 10) };
+    if (![t.x, t.y, t.scale, t.rotation].every(finite)) throw new EditError('Position, scale and rotation must be numbers.');
+    next.transform = {
+      x: clamp(t.x, -1, 2),
+      y: clamp(t.y, -1, 2),
+      scale: clamp(t.scale, 0.05, 10),
+      rotation: Math.round(normalizeDegrees(t.rotation) * 100) / 100,
+      flipH: !!t.flipH,
+      flipV: !!t.flipV,
+    };
+  }
+  if (patch.opacity !== undefined) {
+    if (!finite(patch.opacity)) throw new EditError('Opacity must be a number.');
+    next.opacity = clamp(patch.opacity, 0, 1);
+  }
+  if (patch.keepPitch !== undefined) next.keepPitch = !!patch.keepPitch;
+  if (patch.denoise !== undefined) {
+    if (![0, 1, 2, 3].includes(patch.denoise)) throw new EditError('Unknown noise reduction level.');
+    next.denoise = patch.denoise;
   }
   if (patch.crop) {
     const c = { ...clip.crop, ...patch.crop };
@@ -578,7 +763,7 @@ export function updateClip(doc: ProjectDoc, clipId: string, patch: ClipPatch): P
   }
   if (patch.volume !== undefined) {
     if (!finite(patch.volume)) throw new EditError('Volume must be a number.');
-    next.volume = clamp(patch.volume, 0, 1);
+    next.volume = clamp(patch.volume, 0, MAX_GAIN);
   }
   if (patch.muted !== undefined) next.muted = !!patch.muted;
   const dur = clipDuration(clip);
@@ -590,7 +775,233 @@ export function updateClip(doc: ProjectDoc, clipId: string, patch: ClipPatch): P
     next.fadeInTicks = fi;
     next.fadeOutTicks = fo;
   }
+  if (patch.videoFadeInTicks !== undefined || patch.videoFadeOutTicks !== undefined) {
+    const fi = patch.videoFadeInTicks ?? clip.videoFadeInTicks;
+    const fo = patch.videoFadeOutTicks ?? clip.videoFadeOutTicks;
+    if (!isTick(fi) || !isTick(fo)) throw new EditError('Fades must be whole frames.');
+    if (fi + fo > dur) throw new EditError('Fade in and fade out together cannot be longer than the clip.');
+    next.videoFadeInTicks = fi;
+    next.videoFadeOutTicks = fo;
+  }
   return finalize(replaceClips(doc, [next]));
+}
+
+// ───────────────────────────── speed, reverse, freeze ─────────────────────────────
+
+/**
+ * Change playback speed. The source range stays put, so the clip gets shorter or longer on the
+ * timeline; everything after it on the same track moves by the difference (nothing overlaps, no gap opens).
+ */
+export function setSpeed(doc: ProjectDoc, clipId: string, speed: number): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  if (clip.freezeTicks !== null) throw new EditError('A freeze frame has no speed. Change its length instead.');
+  if (getAsset(doc, clip.assetId).kind === 'image') throw new EditError('Still images have no speed. Change their length instead.');
+  if (!finite(speed)) throw new EditError('Speed must be a number.');
+  const s = Math.round(clamp(speed, MIN_SPEED, MAX_SPEED) * 100) / 100;
+  if (s === clip.speed) return doc;
+  // Never reach past the original source range: round the new length down.
+  const len = Math.max(1, Math.floor((clip.outTicks - clip.inTicks) / s + 1e-6));
+  const updated = clampFades(withLength({ ...clip, speed: s }, len, clip.reversed ? 'out' : 'in'));
+  const delta = clipDuration(updated) - clipDuration(clip);
+  let working = replaceClips(doc, [updated]);
+  const list = trackClips(working, clip.trackId);
+  const next = list[list.findIndex((c) => c.id === clipId) + 1];
+  if (next && delta !== 0) working = shiftFrom(working, next, delta);
+  try {
+    return finalize(working, [clip.trackId]);
+  } catch (e) {
+    if (e instanceof EditError) throw new EditError(`That speed would make the clip too short for its transitions. ${e.message}`);
+    throw e;
+  }
+}
+
+/** Play the clip's source range backwards (or forwards again). Length and position are unchanged. */
+export function setReversed(doc: ProjectDoc, clipId: string, reversed: boolean): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  if (clip.freezeTicks !== null) throw new EditError('A freeze frame has nothing to reverse.');
+  if (getAsset(doc, clip.assetId).kind === 'image') throw new EditError('Still images cannot be reversed.');
+  if (clip.reversed === reversed) return doc;
+  return finalize(replaceClips(doc, [{ ...clip, reversed }]));
+}
+
+/**
+ * Hold the frame under the playhead for `holdTicks`: the clip is split there, a freeze frame is
+ * inserted, and the rest of the clip (and everything after it on the track) moves later.
+ */
+export function freezeFrame(doc: ProjectDoc, clipId: string, at: Ticks, holdTicks: Ticks): { doc: ProjectDoc; freezeId: string } {
+  const clip = getClip(doc, clipId);
+  const asset = getAsset(doc, clip.assetId);
+  if (asset.kind !== 'video' || clip.audioOnly) throw new EditError('Freeze frames work on video clips.');
+  if (clip.freezeTicks !== null) throw new EditError('This is already a freeze frame.');
+  if (!(at >= clip.startTicks && at < clipEnd(clip))) throw new EditError('Move the playhead over the clip to freeze that frame.');
+  if (!isTick(holdTicks) || holdTicks < 1) throw new EditError('A freeze frame must be at least one frame long.');
+  if (holdTicks > MAX_FREEZE_SEC * doc.project.fps) throw new EditError(`A freeze frame can be at most ${MAX_FREEZE_SEC} seconds.`);
+  const offset = at - clip.startTicks;
+  if (offset === 0 && clip.transitionIn) throw new EditError('Cannot freeze inside a transition.');
+  const frame = clamp(Math.floor(sourceAt(clip, offset) + 1e-6), 0, Math.max(0, asset.durationTicks - 1));
+  let working = doc;
+  let afterId = clipId;
+  if (offset > 0) {
+    const r = splitClip(working, clipId, at);
+    working = r.doc;
+    afterId = r.rightId;
+  }
+  working = shiftFrom(working, getClip(working, afterId), holdTicks);
+  const freeze: Clip = makeClip(
+    { id: newId('clip'), trackId: clip.trackId, assetId: clip.assetId, startTicks: at, inTicks: frame, outTicks: frame + 1 },
+    { freezeTicks: holdTicks, transform: { ...clip.transform }, crop: { ...clip.crop }, opacity: clip.opacity },
+  );
+  return { doc: finalize({ ...working, clips: [...working.clips, freeze] }, [clip.trackId]), freezeId: freeze.id };
+}
+
+// ───────────────────────────── detached audio ─────────────────────────────
+
+/**
+ * Move a video clip's sound onto its own clip on an audio track (the first one with room at that
+ * time, or a new one). The video clip then plays silent until the sound is re-attached.
+ */
+export function detachAudio(doc: ProjectDoc, clipId: string): { doc: ProjectDoc; audioClipId: string } {
+  const clip = getClip(doc, clipId);
+  const asset = getAsset(doc, clip.assetId);
+  if (clipTrackKind(doc, clip) === 'audio') throw new EditError('This is already an audio clip.');
+  if (asset.kind !== 'video' || !asset.hasAudio) throw new EditError('This clip has no sound to detach.');
+  if (clip.freezeTicks !== null) throw new EditError('A freeze frame has no sound.');
+  if (clip.audioDetached) throw new EditError('The sound is already detached.');
+  const start = clip.startTicks;
+  const end = clipEnd(clip);
+  let working = doc;
+  let track = doc.tracks
+    .filter((t) => t.kind === 'audio')
+    .sort((a, b) => a.order - b.order)
+    .find((t) => isFree(doc, t.id, start, end));
+  if (!track) {
+    const r = addTrack(working, 'audio');
+    working = r.doc;
+    track = getTrack(working, r.trackId);
+  }
+  // Keep the sound of any transition the video clip had: carry it over as audio fades.
+  const list = trackClips(doc, clip.trackId);
+  const next = list[list.findIndex((c) => c.id === clipId) + 1];
+  const dur = clipDuration(clip);
+  const [fadeIn, fadeOut] = clampPair(
+    Math.max(clip.fadeInTicks, clip.transitionIn?.durationTicks ?? 0),
+    Math.max(clip.fadeOutTicks, next?.transitionIn?.durationTicks ?? 0),
+    dur,
+  );
+  const audio: Clip = makeClip(
+    { id: newId('clip'), trackId: track.id, assetId: asset.id, startTicks: start, inTicks: clip.inTicks, outTicks: clip.outTicks },
+    {
+      speed: clip.speed,
+      keepPitch: clip.keepPitch,
+      reversed: clip.reversed,
+      volume: clip.volume,
+      muted: clip.muted,
+      fadeInTicks: fadeIn,
+      fadeOutTicks: fadeOut,
+      denoise: clip.denoise,
+      audioOnly: true,
+      detachedFrom: clip.id,
+    },
+  );
+  const video: Clip = { ...getClip(working, clipId), audioDetached: true };
+  working = replaceClips({ ...working, clips: [...working.clips, audio] }, [video]);
+  return { doc: finalize(working, [track.id]), audioClipId: audio.id };
+}
+
+/**
+ * Give a video clip its own sound back and remove the audio detached from it. Works from either the
+ * video clip or the detached audio clip; the detached clip's volume, fades and noise reduction carry over.
+ */
+export function reattachAudio(doc: ProjectDoc, clipId: string): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  const videoId = clip.audioOnly ? clip.detachedFrom : clip.id;
+  const video = videoId ? doc.clips.find((c) => c.id === videoId) : undefined;
+  if (!video) throw new EditError('The video clip this sound came from has been deleted.');
+  if (!video.audioDetached) throw new EditError('This clip’s sound is not detached.');
+  const detached = doc.clips.filter((c) => c.audioOnly && c.detachedFrom === video.id);
+  const src = detached.length === 1 ? detached[0] : null;
+  const restored = clampFades({
+    ...video,
+    audioDetached: false,
+    ...(src ? { volume: src.volume, muted: src.muted, denoise: src.denoise, fadeInTicks: src.fadeInTicks, fadeOutTicks: src.fadeOutTicks } : {}),
+  });
+  const removed = new Set(detached.map((c) => c.id));
+  const clips = doc.clips.filter((c) => !removed.has(c.id)).map((c) => (c.id === video.id ? restored : c));
+  return finalize({ ...doc, clips }, detached.map((c) => c.trackId));
+}
+
+// ───────────────────────────── copy & paste ─────────────────────────────
+
+/** What a copy puts on the clipboard: clips and text with the media they need. */
+export interface ClipboardPayload {
+  fps: number;
+  clips: Clip[];
+  assets: Asset[];
+  texts: TextOverlay[];
+}
+
+export function copyItems(doc: ProjectDoc, clipIds: readonly string[], textIds: readonly string[] = []): ClipboardPayload {
+  const clips = doc.clips.filter((c) => clipIds.includes(c.id)).map((c) => ({ ...c }));
+  const texts = doc.textOverlays.filter((t) => textIds.includes(t.id)).map((t) => ({ ...t }));
+  const used = new Set(clips.map((c) => c.assetId));
+  return { fps: doc.project.fps, clips, assets: doc.assets.filter((a) => used.has(a.id)), texts };
+}
+
+/**
+ * Paste clipboard items so the earliest one starts at `at`, keeping their relative timing. Each clip
+ * goes on its original track when that has room, else the first track of the right kind with room,
+ * else a new track. Pasted clips don't bring transitions; media missing from the project is added.
+ */
+export function pasteItems(doc: ProjectDoc, payload: ClipboardPayload, at: Ticks): { doc: ProjectDoc; clipIds: string[]; textIds: string[] } {
+  if (!payload.clips.length && !payload.texts.length) throw new EditError('There is nothing to paste.');
+  if (payload.fps !== doc.project.fps) throw new EditError('Clips can only be pasted into a project with the same frame rate.');
+  let working = doc;
+  const assetIds = new Map<string, string>();
+  for (const a of payload.assets) {
+    const path = a.localPath.toLowerCase();
+    const existing = working.assets.find((x) => x.localPath.toLowerCase() === path);
+    if (existing) {
+      assetIds.set(a.id, existing.id);
+      continue;
+    }
+    const fresh: Asset = { ...a, id: working.assets.some((x) => x.id === a.id) ? newId('asset') : a.id };
+    working = { ...working, assets: [...working.assets, fresh] };
+    assetIds.set(a.id, fresh.id);
+  }
+  const base = Math.min(...payload.clips.map((c) => c.startTicks), ...payload.texts.map((t) => t.startTicks));
+  const offset = Math.max(0, Math.round(at)) - base;
+  const newIds = new Map(payload.clips.map((c) => [c.id, newId('clip')]));
+  const touched = new Set<string>();
+  const clipIds: string[] = [];
+  for (const c of [...payload.clips].sort((a, b) => a.startTicks - b.startTicks)) {
+    const assetId = assetIds.get(c.assetId);
+    if (!assetId) continue;
+    const start = c.startTicks + offset;
+    const end = start + clipDuration(c);
+    const kind = c.audioOnly ? 'audio' : trackKindFor(getAsset(working, assetId).kind);
+    const sameKind = working.tracks.filter((t) => t.kind === kind).sort((a, b) => a.order - b.order);
+    const original = sameKind.find((t) => t.id === c.trackId);
+    let track = [...(original ? [original] : []), ...sameKind].find((t) => isFree(working, t.id, start, end));
+    if (!track) {
+      const r = addTrack(working, kind);
+      working = r.doc;
+      track = getTrack(working, r.trackId);
+    }
+    const id = newIds.get(c.id)!;
+    const detachedFrom = c.detachedFrom && newIds.has(c.detachedFrom) ? newIds.get(c.detachedFrom)! : null;
+    // A video copied without its detached sound gets its sound back.
+    const audioDetached = c.audioDetached && payload.clips.some((x) => x.audioOnly && x.detachedFrom === c.id);
+    working = { ...working, clips: [...working.clips, { ...c, id, trackId: track.id, assetId, startTicks: start, transitionIn: null, detachedFrom, audioDetached }] };
+    touched.add(track.id);
+    clipIds.push(id);
+  }
+  const textIds: string[] = [];
+  for (const t of payload.texts) {
+    const id = newId('txt');
+    working = { ...working, textOverlays: [...working.textOverlays, { ...t, id, startTicks: t.startTicks + offset, endTicks: t.endTicks + offset }] };
+    textIds.push(id);
+  }
+  return { doc: finalize(working, touched), clipIds, textIds };
 }
 
 /** Scale so the cropped source covers the whole canvas ("fill") or fits inside it ("fit"). */
@@ -680,7 +1091,7 @@ export function relinkAsset(doc: ProjectDoc, assetId: string, info: Omit<Asset, 
 }
 
 /** Patch runtime-derived asset fields (proxy/thumbnail paths). Not an edit; callers apply it to all history states. */
-export function patchAsset(doc: ProjectDoc, assetId: string, patch: Partial<Pick<Asset, 'proxyPath' | 'thumbPath' | 'stripPath'>>): ProjectDoc {
+export function patchAsset(doc: ProjectDoc, assetId: string, patch: Partial<Pick<Asset, 'proxyPath' | 'thumbPath' | 'stripPath' | 'wavePath'>>): ProjectDoc {
   if (!doc.assets.some((a) => a.id === assetId)) return doc;
   return { ...doc, assets: doc.assets.map((a) => (a.id === assetId ? { ...a, ...patch } : a)) };
 }

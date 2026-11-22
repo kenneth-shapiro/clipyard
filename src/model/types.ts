@@ -7,7 +7,10 @@
  * Source time vs. project time:
  *  - `Asset.durationTicks` / `Clip.inTicks` / `Clip.outTicks` are measured on the SOURCE media.
  *  - `Clip.startTicks` and `Project.durationTicks` are measured on the PROJECT timeline.
- *  - A clip occupies project range [startTicks, startTicks + (outTicks - inTicks)).
+ *  - A clip occupies project range [startTicks, startTicks + clipDuration(clip)), where the
+ *    duration is `(outTicks - inTicks) / speed` (always a whole number of frames) or, for a
+ *    freeze frame, `freezeTicks`. With speed ≠ 1 the source points may be fractional ticks;
+ *    timeline positions are always integers.
  */
 
 export type Ticks = number;
@@ -59,6 +62,8 @@ export interface Asset {
   thumbPath: string | null;
   /** Filmstrip (video) or waveform (audio) image for the timeline. */
   stripPath: string | null;
+  /** Waveform of a video's sound, shown when that sound is detached onto an audio track. */
+  wavePath: string | null;
 }
 
 export interface Track {
@@ -87,30 +92,70 @@ export interface Transform {
   x: number;
   y: number;
   scale: number;
+  /** Degrees, clockwise, about the clip centre. */
+  rotation: number;
+  /** Mirror left–right / top–bottom (applied before rotation). */
+  flipH: boolean;
+  flipV: boolean;
 }
 
+/**
+ * `crossfade` dissolves; `dipBlack`/`dipWhite` fade through a colour; `slide` moves the incoming
+ * clip in over the outgoing one; `push` moves both; `wipe` reveals the incoming clip behind a
+ * moving straight edge.
+ */
+export type TransitionKind = 'crossfade' | 'dipBlack' | 'dipWhite' | 'slide' | 'push' | 'wipe';
+/** Direction of motion for slide, push and wipe (e.g. `left`: moves towards the left edge). */
+export type TransitionDirection = 'left' | 'right' | 'up' | 'down';
+
 export interface Transition {
-  kind: 'crossfade';
+  kind: TransitionKind;
   durationTicks: Ticks;
+  direction: TransitionDirection;
 }
+
+/** Noise reduction strength: off, light, medium, strong. */
+export type DenoiseLevel = 0 | 1 | 2 | 3;
 
 export interface Clip {
   id: string;
   trackId: string;
   assetId: string;
   startTicks: Ticks;
-  inTicks: Ticks;
-  outTicks: Ticks;
+  /** Source in/out (source ticks; fractional only when `speed` ≠ 1). */
+  inTicks: number;
+  outTicks: number;
+  /** Playback speed, 0.1–10. */
+  speed: number;
+  /** Keep the original pitch when the speed changes (otherwise pitch follows speed). */
+  keepPitch: boolean;
+  /** Freeze frame: holds source frame `inTicks` for this many ticks (`outTicks` = `inTicks` + 1). */
+  freezeTicks: Ticks | null;
+  /** Play the source range backwards (uses a reversed copy built from the original). */
+  reversed: boolean;
   transform: Transform;
   crop: Crop;
-  /** Linear gain 0..1. */
+  /** Picture opacity 0..1. */
+  opacity: number;
+  /** Picture fade in from / out to transparent (over the background or lower tracks). */
+  videoFadeInTicks: Ticks;
+  videoFadeOutTicks: Ticks;
+  /** Linear gain 0..MAX_GAIN (+12 dB). */
   volume: number;
   /** Mutes this clip's audio only. */
   muted: boolean;
+  /** Audio fades. */
   fadeInTicks: Ticks;
   fadeOutTicks: Ticks;
+  denoise: DenoiseLevel;
+  /** This video clip's sound has been detached onto an audio track (the clip itself plays silent). */
+  audioDetached: boolean;
+  /** Uses only the media's sound: a detached audio clip. Lives on an audio track. */
+  audioOnly: boolean;
+  /** For a detached audio clip: the video clip it came from (null once that clip is gone). */
+  detachedFrom: string | null;
   /**
-   * Crossfade from the previous clip on the same track. When set, this clip overlaps the
+   * Transition from the previous clip on the same track. When set, this clip overlaps the
    * previous clip by exactly `durationTicks` (it starts that many ticks before the previous clip ends).
    */
   transitionIn: Transition | null;

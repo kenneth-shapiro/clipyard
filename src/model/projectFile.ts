@@ -4,16 +4,18 @@
  *
  * Version history:
  *   1 — initial format.
+ *   2 — clip speed, freeze frames, reverse, opacity, rotation & mirroring, picture fades, detached
+ *       audio, noise reduction, transition kinds with direction; waveform path for video assets.
  * To change the format: bump PROJECT_FILE_VERSION and add a step to MIGRATIONS that upgrades
  * the previous version's raw JSON in place.
  */
 import { z } from 'zod';
-import { computeDuration, layoutProblem, trackClips, trackKindFor } from './ops';
+import { clipDefaults, clipDuration, computeDuration, DEFAULT_TRANSFORM, layoutProblem, MAX_GAIN, MAX_SPEED, MIN_SPEED, TRANSITION_DIRECTIONS, TRANSITION_KINDS, trackClips, trackKindFor } from './ops';
 import { durationSecToTicks, SUPPORTED_FPS } from './ticks';
 import type { ProjectDoc } from './types';
 
 export const PROJECT_FILE_FORMAT = 'clipyard.project';
-export const PROJECT_FILE_VERSION = 1;
+export const PROJECT_FILE_VERSION = 2;
 export const PROJECT_FILE_EXTENSION = 'clipyard';
 export const MAX_PROJECT_BYTES = 50 * 1024 * 1024;
 
@@ -25,8 +27,26 @@ export class ProjectFileError extends Error {
 }
 
 type RawFile = { format?: unknown; version?: unknown; [k: string]: unknown };
+type RawRecord = Record<string, unknown>;
+const isRecord = (v: unknown): v is RawRecord => !!v && typeof v === 'object' && !Array.isArray(v);
+
 const MIGRATIONS: Record<number, (raw: RawFile) => RawFile> = {
-  // e.g. 1: (raw) => ({ ...raw, version: 2, doc: upgradeDocV1toV2(raw.doc) }),
+  // 1 → 2: new clip fields take their defaults; crossfades gain a direction; assets gain wavePath.
+  1: (raw) => {
+    const doc = isRecord(raw.doc) ? { ...raw.doc } : raw.doc;
+    if (isRecord(doc)) {
+      if (Array.isArray(doc.clips)) {
+        doc.clips = doc.clips.map((c: unknown) => {
+          if (!isRecord(c)) return c;
+          const transform = isRecord(c.transform) ? c.transform : {};
+          const transitionIn = isRecord(c.transitionIn) ? { direction: 'left', ...c.transitionIn } : null;
+          return { ...clipDefaults(), ...c, transform: { ...DEFAULT_TRANSFORM, ...transform }, transitionIn };
+        });
+      }
+      if (Array.isArray(doc.assets)) doc.assets = doc.assets.map((a: unknown) => (isRecord(a) ? { wavePath: null, ...a } : a));
+    }
+    return { ...raw, version: 2, doc };
+  },
 };
 
 const tick = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -68,6 +88,7 @@ const AssetSchema = z.object({
   proxyPath: path.nullable(),
   thumbPath: path.nullable(),
   stripPath: path.nullable(),
+  wavePath: path.nullable(),
 });
 
 const TrackSchema = z.object({
@@ -79,20 +100,46 @@ const TrackSchema = z.object({
   name: z.string().min(1).max(60),
 });
 
+const sourcePoint = z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER);
+
 const ClipSchema = z.object({
   id,
   trackId: id,
   assetId: id,
   startTicks: tick,
-  inTicks: tick,
-  outTicks: tick,
-  transform: z.object({ x: frac(-1, 2), y: frac(-1, 2), scale: frac(0.05, 10) }),
+  inTicks: sourcePoint,
+  outTicks: sourcePoint,
+  speed: frac(MIN_SPEED, MAX_SPEED),
+  keepPitch: z.boolean(),
+  freezeTicks: tick.min(1).nullable(),
+  reversed: z.boolean(),
+  transform: z.object({
+    x: frac(-1, 2),
+    y: frac(-1, 2),
+    scale: frac(0.05, 10),
+    rotation: frac(-180, 180),
+    flipH: z.boolean(),
+    flipV: z.boolean(),
+  }),
   crop: z.object({ left: frac(0, 0.9), top: frac(0, 0.9), right: frac(0, 0.9), bottom: frac(0, 0.9) }),
-  volume: frac(0, 1),
+  opacity: frac(0, 1),
+  videoFadeInTicks: tick,
+  videoFadeOutTicks: tick,
+  volume: frac(0, MAX_GAIN + 1e-9),
   muted: z.boolean(),
   fadeInTicks: tick,
   fadeOutTicks: tick,
-  transitionIn: z.object({ kind: z.literal('crossfade'), durationTicks: tick.min(1) }).nullable(),
+  denoise: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
+  audioDetached: z.boolean(),
+  audioOnly: z.boolean(),
+  detachedFrom: id.nullable(),
+  transitionIn: z
+    .object({
+      kind: z.enum(TRANSITION_KINDS as [string, ...string[]]),
+      durationTicks: tick.min(1),
+      direction: z.enum(TRANSITION_DIRECTIONS as [string, ...string[]]),
+    })
+    .nullable(),
 });
 
 const TextSchema = z.object({
@@ -240,14 +287,19 @@ export function parseProject(text: string): ParsedProject {
   doc.assets = doc.assets.map((a) => ({ ...a, durationTicks: a.kind === 'image' ? 0 : durationSecToTicks(a.durationSec, doc.project.fps) }));
   for (const a of doc.assets) assets.set(a.id, a);
   doc.tracks = doc.tracks.map((t) => (t.projectId === doc.project.id ? t : { ...t, projectId: doc.project.id }));
+  const clipIds = new Set(doc.clips.map((c) => c.id));
   for (const c of doc.clips) {
     const a = assets.get(c.assetId) ?? fail(`clip ${c.id} uses missing media ${c.assetId}.`);
     const t = tracks.get(c.trackId) ?? fail(`clip ${c.id} is on a missing track.`);
-    if (t.kind !== trackKindFor(a.kind)) fail(`clip ${c.id} is on the wrong kind of track.`);
+    if (c.audioOnly && (a.kind !== 'video' || !a.hasAudio)) fail(`clip ${c.id} is detached audio from media without sound.`);
+    if (t.kind !== (c.audioOnly ? 'audio' : trackKindFor(a.kind))) fail(`clip ${c.id} is on the wrong kind of track.`);
     if (c.outTicks <= c.inTicks) fail(`clip ${c.id} has no length.`);
     if (a.kind !== 'image' && c.outTicks > a.durationTicks + 1) fail(`clip ${c.id} extends past the end of its media.`);
-    if (c.fadeInTicks + c.fadeOutTicks > c.outTicks - c.inTicks) fail(`clip ${c.id} has fades longer than the clip.`);
+    const dur = clipDuration(c);
+    if (c.fadeInTicks + c.fadeOutTicks > dur || c.videoFadeInTicks + c.videoFadeOutTicks > dur) fail(`clip ${c.id} has fades longer than the clip.`);
   }
+  // Links to clips that no longer exist are dropped rather than rejected.
+  doc.clips = doc.clips.map((c) => (c.detachedFrom && !clipIds.has(c.detachedFrom) ? { ...c, detachedFrom: null } : c));
   for (const t of doc.tracks) {
     const p = layoutProblem(trackClips(doc, t.id));
     if (p) fail(`track “${t.name}”: ${p}`);

@@ -2,7 +2,7 @@
 //! FFmpeg can't be found. Runs as one sequential test because some checks use process-wide
 //! environment hooks.
 
-use clipyard_core::plan::{AudioLayer, Output, Overlay, Rect, RenderPlan, VideoLayer};
+use clipyard_core::plan::{AudioLayer, Output, Overlay, Rect, RenderPlan, Size, Transition, VideoLayer, PLAN_VERSION};
 use clipyard_core::{analysis, ffmpeg, media, project_io, render, samples};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,26 +14,72 @@ fn scratch() -> PathBuf {
     d
 }
 
+const CROP_A: Rect = Rect { x: 0, y: 0, w: 1280, h: 720 };
+const RECT_A: Rect = Rect { x: 0, y: 438, w: 720, h: 404 };
+
+/// A plain 720×404 video layer (1280×720 source fitted to a 720-wide canvas).
+fn vlayer(path: &str, start: u64, end: u64, src_sec: f64) -> VideoLayer {
+    VideoLayer {
+        kind: "video".into(),
+        path: path.into(),
+        color: None,
+        start_ticks: start,
+        end_ticks: end,
+        src_start_sec: src_sec,
+        rate: 1.0,
+        crop: CROP_A,
+        size: Size { w: RECT_A.w, h: RECT_A.h },
+        rect: RECT_A,
+        rotation: 0.0,
+        flip_h: false,
+        flip_v: false,
+        opacity: 1.0,
+        fade_in_ticks: 0,
+        fade_out_ticks: 0,
+        trans_in: None,
+        trans_out: None,
+    }
+}
+
+fn alayer(path: &str, start: u64, end: u64, src_sec: f64, volume: f64) -> AudioLayer {
+    AudioLayer {
+        path: path.into(),
+        start_ticks: start,
+        end_ticks: end,
+        src_start_sec: src_sec,
+        rate: 1.0,
+        keep_pitch: true,
+        volume,
+        fade_in_ticks: 0,
+        fade_out_ticks: 0,
+        denoise: 0,
+    }
+}
+
+fn trans(kind: &str, direction: &str, d: u64) -> Option<Transition> {
+    Some(Transition { kind: kind.into(), direction: direction.into(), duration_ticks: d })
+}
+
 fn base_plan(out: &Path, pulse: &str, harbor: &str, music: &str, overlay_png: &Path) -> RenderPlan {
     // 30 fps, 9:16 720p. Clip A: sync-pulse source 0.5 s → 3.5 s at 0 s. Clip B: harbor 0 → 3 s at 3 s,
     // crossfading in over 15 frames (so it starts at 2.5 s). Music under everything with fades.
-    let crop_a = Rect { x: 0, y: 0, w: 1280, h: 720 };
-    let rect_a = Rect { x: 0, y: 438, w: 720, h: 404 };
+    let a = vlayer(pulse, 0, 90, 0.5);
+    let mut b = vlayer(harbor, 75, 165, 0.0);
+    b.trans_in = trans("crossfade", "left", 15);
+    let mut pulse_audio = alayer(pulse, 0, 90, 0.5, 1.0);
+    pulse_audio.fade_out_ticks = 15;
+    let mut music_audio = alayer(music, 0, 165, 0.0, 0.3);
+    music_audio.fade_in_ticks = 30;
+    music_audio.fade_out_ticks = 45;
     RenderPlan {
-        version: 1,
+        version: PLAN_VERSION,
         width: 720,
         height: 1280,
         fps: 30,
         duration_ticks: 165,
         background: "#101114".into(),
-        video: vec![
-            VideoLayer { kind: "video".into(), path: pulse.into(), start_ticks: 0, end_ticks: 90, in_ticks: 15, crop: crop_a, rect: rect_a, fade_in_ticks: 0 },
-            VideoLayer { kind: "video".into(), path: harbor.into(), start_ticks: 75, end_ticks: 165, in_ticks: 0, crop: crop_a, rect: rect_a, fade_in_ticks: 15 },
-        ],
-        audio: vec![
-            AudioLayer { path: pulse.into(), start_ticks: 0, end_ticks: 90, in_ticks: 15, volume: 1.0, fade_in_ticks: 0, fade_out_ticks: 15 },
-            AudioLayer { path: music.into(), start_ticks: 0, end_ticks: 165, in_ticks: 0, volume: 0.3, fade_in_ticks: 30, fade_out_ticks: 45 },
-        ],
+        video: vec![a, b],
+        audio: vec![pulse_audio, music_audio],
         overlays: vec![Overlay { id: "title".into(), start_ticks: 10, end_ticks: 100, x: 160, y: 200, w: 400, h: 120, png_base64: None, png_path: Some(overlay_png.to_string_lossy().to_string()) }],
         output: Output { path: out.to_string_lossy().to_string(), crf: 23, preset: "veryfast".into(), audio_bitrate_k: 160 },
     }
@@ -138,17 +184,13 @@ fn end_to_end_acceptance() {
     long.duration_ticks = 30 * 120;
     long.output.preset = "medium".into();
     long.output.crf = 16;
-    long.video = vec![VideoLayer {
-        kind: "image".into(),
-        path: set.media[4].clone(),
-        start_ticks: 0,
-        end_ticks: 30 * 120,
-        in_ticks: 0,
-        crop: Rect { x: 0, y: 0, w: 1920, h: 1080 },
-        rect: Rect { x: -1167, y: 0, w: 3414, h: 1920 },
-        fade_in_ticks: 0,
-    }];
-    long.audio = vec![AudioLayer { path: music.clone(), start_ticks: 0, end_ticks: 600, in_ticks: 0, volume: 0.5, fade_in_ticks: 0, fade_out_ticks: 0 }];
+    let mut still = vlayer(&set.media[4], 0, 30 * 120, 0.0);
+    still.kind = "image".into();
+    still.crop = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+    still.size = Size { w: 3414, h: 1920 };
+    still.rect = Rect { x: -1168, y: 0, w: 3414, h: 1920 };
+    long.video = vec![still];
+    long.audio = vec![alayer(music, 0, 600, 0.0, 0.5)];
     long.overlays.clear();
     let flag = Arc::new(AtomicBool::new(false));
     let f2 = flag.clone();
@@ -202,6 +244,103 @@ fn end_to_end_acceptance() {
     assert_eq!(pinfo.height, 540);
     assert!((pinfo.duration_sec - big_info.duration_sec).abs() < 0.05, "proxy keeps timing");
     assert_eq!(std::fs::read(&big).unwrap(), before, "original unchanged");
+
+    // ── Video with sound gets a waveform too (shown when its sound is detached).
+    let pulse_info = media::import(&tools, Path::new(pulse), &cache).expect("probe pulse");
+    assert!(pulse_info.has_audio && pulse_info.wave_path.as_deref().map(|p| Path::new(p).is_file()).unwrap_or(false), "waveform for video sound");
+
+    // ── Speed 2× (pitch kept), freeze frame, rotation, mirror, opacity, picture fades, +9.5 dB.
+    // The pulse flashes and beeps every second; at 2× they land every 0.5 s and must stay in sync.
+    let speed_out = dir.join("speed.mp4");
+    let mut sp = base_plan(&speed_out, pulse, harbor, music, &png);
+    sp.duration_ticks = 120;
+    let mut fast = vlayer(pulse, 0, 90, 0.0);
+    fast.rate = 2.0;
+    fast.rotation = 90.0;
+    fast.rect = Rect { x: 158, y: 280, w: 404, h: 720 };
+    fast.flip_h = true;
+    fast.opacity = 0.85;
+    fast.fade_in_ticks = 6;
+    fast.fade_out_ticks = 6;
+    let mut freeze = vlayer(pulse, 90, 120, 2.0);
+    freeze.rate = 0.0;
+    sp.video = vec![fast, freeze];
+    let mut fast_audio = alayer(pulse, 0, 90, 0.0, 3.0);
+    fast_audio.rate = 2.0;
+    sp.audio = vec![fast_audio];
+    sp.overlays.clear();
+    let o = render::render(&tools, &sp, &dir.join("job6"), &cancel, |_| {}).expect("speed render");
+    let v = &o.verification;
+    assert_eq!(v.video_frames, Some(120), "speed + freeze: exact frames");
+    assert!((v.audio_duration_sec.unwrap() - 4.0).abs() <= 0.0215, "audio duration {:?}", v.audio_duration_sec);
+    let sync = analysis::sync_report(&tools, &speed_out).expect("sync at 2x");
+    eprintln!("2x sync: {sync:?}");
+    let fl: Vec<f64> = sync.flashes.iter().copied().filter(|t| *t < 2.9).collect();
+    assert!(fl.iter().any(|t| (t - 0.5).abs() < 0.034) && fl.iter().any(|t| (t - 1.0).abs() < 0.034), "flashes every 0.5 s at 2x: {fl:?}");
+    assert!(sync.pairs.len() >= 3 && sync.max_abs_offset_ms < 34.0, "A/V stays in sync at 2x: {} ms", sync.max_abs_offset_ms);
+
+    // ── Transitions: push, wipe and dip-to-black render with exact timing.
+    let tr_out = dir.join("transitions.mp4");
+    let mut tp = base_plan(&tr_out, pulse, harbor, music, &png);
+    tp.duration_ticks = 210;
+    let mut a = vlayer(pulse, 0, 60, 0.0);
+    a.trans_out = trans("push", "left", 12);
+    let mut b = vlayer(harbor, 48, 120, 0.0);
+    b.trans_in = trans("push", "left", 12);
+    let mut c = vlayer(pulse, 110, 170, 1.0);
+    c.trans_in = trans("wipe", "right", 10);
+    c.trans_out = trans("dipBlack", "left", 10);
+    let mut d = vlayer(harbor, 160, 210, 2.0);
+    d.trans_in = trans("dipBlack", "left", 10);
+    let mut dip = vlayer("", 160, 170, 0.0);
+    dip.kind = "solid".into();
+    dip.color = Some("#000000".into());
+    dip.rect = Rect { x: 0, y: 0, w: 720, h: 1280 };
+    dip.size = Size { w: 720, h: 1280 };
+    dip.trans_in = trans("dipBlack", "left", 10);
+    tp.video = vec![a, b, c, d, dip];
+    let mut music_dn = alayer(music, 0, 210, 0.0, 1.0);
+    music_dn.denoise = 2;
+    tp.audio = vec![music_dn];
+    tp.overlays.clear();
+    let o = render::render(&tools, &tp, &dir.join("job7"), &cancel, |_| {}).expect("transitions render");
+    assert_eq!(o.verification.video_frames, Some(210), "transitions: exact frames");
+    assert!(o.warnings.is_empty(), "transition expressions are accepted: {:?}", o.warnings);
+
+    // ── Reversed copy: same length, picture and sound; a reversed clip renders exactly.
+    let rev = media::make_variant(&tools, &pulse_info, &cache, "reverse", &AtomicBool::new(false), |_| {}).expect("reverse");
+    let rinfo = media::probe(&tools, &rev).unwrap();
+    assert!(rinfo.has_video && rinfo.has_audio);
+    assert!((rinfo.duration_sec - pulse_info.duration_sec).abs() < 0.1, "reversed copy keeps the length: {} vs {}", rinfo.duration_sec, pulse_info.duration_sec);
+    let again = media::make_variant(&tools, &pulse_info, &cache, "reverse", &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(again, rev, "a built copy is reused");
+    let rev_out = dir.join("reversed.mp4");
+    let mut rp = base_plan(&rev_out, pulse, harbor, music, &png);
+    rp.duration_ticks = 90;
+    rp.video = vec![vlayer(&rev.to_string_lossy(), 0, 90, 1.0)];
+    rp.audio = vec![alayer(&rev.to_string_lossy(), 0, 90, 1.0, 1.0)];
+    rp.overlays.clear();
+    let o = render::render(&tools, &rp, &dir.join("job8"), &cancel, |_| {}).expect("reversed render");
+    assert_eq!(o.verification.video_frames, Some(90));
+
+    // ── Noise-reduced copy of the sound, same length.
+    let music_info = media::probe(&tools, Path::new(music)).unwrap();
+    let dn = media::make_variant(&tools, &music_info, &cache, "denoise2", &AtomicBool::new(false), |_| {}).expect("denoise");
+    let dinfo = media::probe(&tools, &dn).unwrap();
+    assert!(dinfo.has_audio && !dinfo.has_video);
+    assert!((dinfo.duration_sec - music_info.duration_sec).abs() < 0.1);
+
+    // ── Loudness: music measures in a plausible range; silence measures as None.
+    let lufs = media::measure_loudness(&tools, Path::new(music), 0.0, 5.0).unwrap().expect("music is not silent");
+    assert!((-40.0..0.0).contains(&lufs), "music loudness {lufs} LUFS");
+    let silent = dir.join("silent.wav");
+    assert!(ffmpeg::command(&tools.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "2"])
+        .arg(&silent)
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(media::measure_loudness(&tools, &silent, 0.0, 2.0).unwrap(), None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

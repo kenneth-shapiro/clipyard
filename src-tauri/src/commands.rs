@@ -66,9 +66,9 @@ fn allow(app: &AppHandle, path: &Path) {
     let _ = app.asset_protocol_scope().allow_file(path);
 }
 
-/// Grant the cached poster and filmstrip/waveform of a media file, when they exist.
-fn allow_thumbs(app: &AppHandle, thumb: &Option<String>, strip: &Option<String>) {
-    for p in [thumb, strip].into_iter().flatten() {
+/// Grant the cached poster, filmstrip and waveform of a media file, when they exist.
+fn allow_thumbs(app: &AppHandle, thumb: &Option<String>, strip: &Option<String>, wave: &Option<String>) {
+    for p in [thumb, strip, wave].into_iter().flatten() {
         if Path::new(p).is_file() {
             allow(app, Path::new(p));
         }
@@ -156,7 +156,7 @@ pub async fn import_media(app: AppHandle, paths: Vec<String>) -> Result<Vec<Impo
             match media::import(&t, &path, &cache) {
                 Ok(info) => {
                     allow(&app, &path);
-                    allow_thumbs(&app, &info.thumb_path, &info.strip_path);
+                    allow_thumbs(&app, &info.thumb_path, &info.strip_path, &info.wave_path);
                     out.push(ImportResult::Ok { info });
                 }
                 Err(e) => out.push(ImportResult::Error { path: p, kind: e.kind().into(), message: e.to_string() }),
@@ -202,6 +202,52 @@ pub async fn start_proxy(app: AppHandle, job_id: String, info: MediaInfo) -> Res
     res
 }
 
+/// Build (or reuse) a reversed or noise-reduced copy of a media file. Progress is reported on the
+/// same `proxy-progress` event as preview copies.
+#[tauri::command]
+pub async fn start_variant(app: AppHandle, job_id: String, info: MediaInfo, variant: String) -> Result<String, CoreError> {
+    if !["reverse", "denoise1", "denoise2", "denoise3"].contains(&variant.as_str()) {
+        return Err(CoreError::Invalid(format!("Unknown media variant “{variant}”.")));
+    }
+    if !Path::new(&info.path).is_file() {
+        return Err(CoreError::NotFound(format!("{} is missing. Relink it first.", info.name)));
+    }
+    let cancel = register_job(&app, &job_id);
+    let app2 = app.clone();
+    let id2 = job_id.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let t = tools(&app2)?;
+        let cache = cache_dir(&app2)?;
+        let mut last = Instant::now();
+        let p = media::make_variant(&t, &info, &cache, &variant, &cancel, |progress| {
+            if last.elapsed().as_millis() > 200 || progress >= 1.0 {
+                last = Instant::now();
+                let _ = app2.emit("proxy-progress", json!({ "jobId": id2, "progress": progress }));
+            }
+        })?;
+        allow(&app2, &p);
+        Ok(p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| CoreError::Io(e.to_string()))?;
+    finish_job(&app, &job_id);
+    res
+}
+
+/// Integrated loudness (LUFS) of a stretch of a media file's sound; null when silent.
+#[tauri::command]
+pub async fn measure_loudness(app: AppHandle, path: String, start_sec: f64, duration_sec: f64) -> Result<Option<f64>, CoreError> {
+    if !start_sec.is_finite() || !duration_sec.is_finite() || duration_sec <= 0.0 || duration_sec > 4.0 * 3600.0 {
+        return Err(CoreError::Invalid("That stretch of media can't be measured.".into()));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let t = tools(&app)?;
+        media::measure_loudness(&t, Path::new(&path), start_sec, duration_sec)
+    })
+    .await
+    .map_err(|e| CoreError::Io(e.to_string()))?
+}
+
 #[tauri::command]
 pub fn cancel_job(state: State<'_, AppState>, job_id: String) -> bool {
     match state.jobs.lock().unwrap().get(&job_id) {
@@ -222,8 +268,11 @@ pub struct PathCheck {
     project_dir: Option<String>,
     proxy_path: Option<String>,
     kind: Option<String>,
+    #[serde(default)]
+    has_audio: bool,
     thumb_path: Option<String>,
     strip_path: Option<String>,
+    wave_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -254,10 +303,12 @@ pub fn check_paths(app: AppHandle, items: Vec<PathCheck>) -> Vec<PathCheckResult
             }
             let thumbs_ok = match it.kind.as_deref() {
                 Some("audio") => is_file(&it.strip_path),
-                Some("video") | Some("image") => is_file(&it.thumb_path) && is_file(&it.strip_path),
+                // A video with sound also needs its waveform (used when the sound is detached).
+                Some("video") => is_file(&it.thumb_path) && is_file(&it.strip_path) && (!it.has_audio || is_file(&it.wave_path)),
+                Some("image") => is_file(&it.thumb_path) && is_file(&it.strip_path),
                 _ => true,
             };
-            allow_thumbs(&app, &it.thumb_path, &it.strip_path);
+            allow_thumbs(&app, &it.thumb_path, &it.strip_path, &it.wave_path);
             let abs = PathBuf::from(&it.local_path);
             if abs.is_file() {
                 allow(&app, &abs);
@@ -283,6 +334,8 @@ pub struct ThumbRequest {
     id: String,
     path: String,
     kind: String,
+    #[serde(default)]
+    has_audio: bool,
     duration_sec: f64,
     hash: String,
 }
@@ -293,6 +346,7 @@ pub struct ThumbResult {
     id: String,
     thumb_path: Option<String>,
     strip_path: Option<String>,
+    wave_path: Option<String>,
 }
 
 /// Rebuild thumbnails, filmstrips and waveforms missing from the cache (it was cleared, or the
@@ -309,9 +363,9 @@ pub async fn ensure_thumbnails(app: AppHandle, items: Vec<ThumbRequest>) -> Resu
             .into_iter()
             .filter(|it| matches!(it.kind.as_str(), "video" | "image" | "audio") && Path::new(&it.path).is_file())
             .map(|it| {
-                let (thumb_path, strip_path) = media::ensure_thumbnails(&t, Path::new(&it.path), &it.kind, it.duration_sec, &it.hash, &cache);
-                allow_thumbs(&app, &thumb_path, &strip_path);
-                ThumbResult { id: it.id, thumb_path, strip_path }
+                let th = media::ensure_thumbnails(&t, Path::new(&it.path), &it.kind, it.has_audio, it.duration_sec, &it.hash, &cache);
+                allow_thumbs(&app, &th.thumb_path, &th.strip_path, &th.wave_path);
+                ThumbResult { id: it.id, thumb_path: th.thumb_path, strip_path: th.strip_path, wave_path: th.wave_path }
             })
             .collect())
     })

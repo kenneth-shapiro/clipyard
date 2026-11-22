@@ -3,31 +3,51 @@
  * It is compiled from the same Composition the preview draws. The Rust side validates it again
  * and turns it into an FFmpeg filter graph.
  */
-import type { Composition, Rect } from './composition';
+import type { Composition, LayerTransition, Rect } from './composition';
 import type { ProjectDoc } from './types';
 
-export const RENDER_PLAN_VERSION = 1;
+export const RENDER_PLAN_VERSION = 2;
 export const MAX_EXPORT_SEC = 3 * 60 * 60;
 
 export interface PlanVideoLayer {
-  kind: 'video' | 'image';
+  kind: 'video' | 'image' | 'solid';
+  /** Media file (the reversed copy for reversed clips); empty for solid layers. */
   path: string;
+  /** Solid layer colour. */
+  color: string | null;
   startTicks: number;
   endTicks: number;
-  inTicks: number;
+  /** Media time at the layer start (seconds). */
+  srcStartSec: number;
+  /** Media seconds per timeline second; 0 = freeze frame. */
+  rate: number;
   crop: Rect;
+  size: { w: number; h: number };
   rect: Rect;
+  rotation: number;
+  flipH: boolean;
+  flipV: boolean;
+  opacity: number;
   fadeInTicks: number;
+  fadeOutTicks: number;
+  transIn: LayerTransition | null;
+  transOut: LayerTransition | null;
 }
 
 export interface PlanAudioLayer {
+  /** Media file (the reversed copy for reversed clips). */
   path: string;
   startTicks: number;
   endTicks: number;
-  inTicks: number;
+  srcStartSec: number;
+  rate: number;
+  keepPitch: boolean;
+  /** Linear gain 0..MAX_GAIN. */
   volume: number;
   fadeInTicks: number;
   fadeOutTicks: number;
+  /** Noise reduction 0 (off) – 3 (strong). */
+  denoise: number;
 }
 
 export interface PlanOverlay {
@@ -100,16 +120,30 @@ export function exportProblems(doc: ProjectDoc, offlineAssetIds: ReadonlySet<str
   return problems;
 }
 
+/** Assets whose reversed copy the export needs (one per asset, shared by every reversed clip). */
+export function reversedAssetsNeeded(comp: Composition): string[] {
+  const ids = new Set<string>();
+  for (const l of comp.video) if (l.reversed) ids.add(l.assetId);
+  for (const l of comp.audio) if (l.reversed) ids.add(l.assetId);
+  return [...ids];
+}
+
 export function buildRenderPlan(
   doc: ProjectDoc,
   comp: Composition,
   rasterized: ReadonlyMap<string, RasterizedOverlay>,
   output: RenderOutput,
+  reversedPaths: ReadonlyMap<string, string> = new Map(),
 ): RenderPlan {
   const assets = new Map(doc.assets.map((a) => [a.id, a]));
-  const pathOf = (id: string) => {
+  const pathOf = (id: string, reversed = false) => {
     const a = assets.get(id);
     if (!a) throw new Error(`Asset ${id} is missing from the project.`);
+    if (reversed) {
+      const p = reversedPaths.get(id);
+      if (!p) throw new Error(`The reversed copy of “${a.name}” is not ready yet.`);
+      return p;
+    }
     return a.localPath; // export always uses the original, never the proxy
   };
   const overlays: PlanOverlay[] = [];
@@ -138,22 +172,35 @@ export function buildRenderPlan(
     background: comp.background,
     video: comp.video.map((l) => ({
       kind: l.kind,
-      path: pathOf(l.assetId),
+      path: l.kind === 'solid' ? '' : pathOf(l.assetId, l.reversed),
+      color: l.color,
       startTicks: l.startTicks,
       endTicks: l.endTicks,
-      inTicks: l.inTicks,
+      srcStartSec: l.srcStartSec,
+      rate: l.rate,
       crop: l.crop,
+      size: l.size,
       rect: l.rect,
+      rotation: l.rotation,
+      flipH: l.flipH,
+      flipV: l.flipV,
+      opacity: l.opacity,
       fadeInTicks: l.fadeInTicks,
+      fadeOutTicks: l.fadeOutTicks,
+      transIn: l.transIn,
+      transOut: l.transOut,
     })),
     audio: comp.audio.map((l) => ({
-      path: pathOf(l.assetId),
+      path: pathOf(l.assetId, l.reversed),
       startTicks: l.startTicks,
       endTicks: l.endTicks,
-      inTicks: l.inTicks,
+      srcStartSec: l.srcStartSec,
+      rate: l.rate,
+      keepPitch: l.keepPitch,
       volume: l.volume,
       fadeInTicks: l.fadeInTicks,
       fadeOutTicks: l.fadeOutTicks,
+      denoise: l.denoise,
     })),
     overlays,
     output,

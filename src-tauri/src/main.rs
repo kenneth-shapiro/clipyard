@@ -13,6 +13,8 @@ fn main() {
             commands::set_ffmpeg_path,
             commands::import_media,
             commands::start_proxy,
+            commands::start_variant,
+            commands::measure_loudness,
             commands::cancel_job,
             commands::check_paths,
             commands::ensure_thumbnails,

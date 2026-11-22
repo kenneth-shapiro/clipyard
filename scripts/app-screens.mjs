@@ -60,6 +60,13 @@ await shot('b-editor-1440');
 // Select the first video clip and the title text.
 await ev(`const c = window.__clipyard; const d = c.store.get().history.present; c.actions.select({ kind: 'clip', id: d.clips[0].id }); return true;`);
 await shot('c-clip-selected-1440');
+// The clip inspector is long: capture it scrolled to the middle and to the end too.
+for (const [name, top] of [['c2-clip-inspector-middle', 640], ['c3-clip-inspector-end', 99999]]) {
+  await ev(`document.querySelector('.inspector').scrollTop = ${top}; return true;`);
+  await sleep(200);
+  await shot(`${name}-1440`);
+}
+await ev(`document.querySelector('.inspector').scrollTop = 0; return true;`);
 await ev(`const c = window.__clipyard; const d = c.store.get().history.present; c.actions.seek(20); c.actions.select({ kind: 'text', id: d.textOverlays[0].id }); c.store.set({ leftTab: 'text' }); return true;`);
 await shot('d-text-selected-1440');
 await ev(`const c = window.__clipyard; const d = c.store.get().history.present; c.actions.seek(30); c.actions.select({ kind: 'caption', id: d.captions[0].id }); c.store.set({ leftTab: 'captions' }); return true;`);

@@ -121,7 +121,8 @@ describe('timeline edits', () => {
     expect(x.project.durationTicks).toBe(105);
     const comp = buildComposition(x);
     const lb = comp.video.find((l) => l.clipId === b.clipId)!;
-    expect(lb.fadeInTicks).toBe(15);
+    expect(lb.transIn).toEqual({ kind: 'crossfade', direction: 'left', durationTicks: 15 });
+    expect(lb.fadeInTicks).toBe(0);
     expect(videoAlpha(lb, 45)).toBe(0);
     expect(videoAlpha(lb, 60)).toBe(1);
     // Audio of the outgoing clip fades out over the overlap; incoming fades in.

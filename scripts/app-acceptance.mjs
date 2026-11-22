@@ -165,9 +165,8 @@ async function main() {
     log('Save → reopen restores the same edit', reopened.ok && reopened.same && !reopened.dirty && reopened.offline === 0, reopened);
 
     // ── Preview duration and sync (plays the composition in real time). The first play starts
-    // right after opening, before media has buffered; it must keep time, and its drift is
-    // reported (known limit: it can start ~0.25 s off and correct itself within ~2-3 s). The
-    // strict sync limit is measured on the second play.
+    // right after opening, before media has buffered; both plays must keep time and stay in sync
+    // (issue #1: the first play used to start ~0.25 s off).
     const playOnce = `${C}
       const e = c.engine(); e.resetStats(); A.seek(0); await new Promise(r => setTimeout(r, 400)); e.play();
       const t0 = performance.now();
@@ -178,9 +177,9 @@ async function main() {
     const warm = await app.evaluate(playOnce);
     const fmt = (p) => `p95 ${p.p95DriftMs.toFixed(1)} ms, max ${p.maxDriftMs.toFixed(1)} ms`;
     log(
-      'Preview plays the full project duration (first play, right after opening)',
-      Math.abs(cold.wallSec - cold.expectedSec) < 0.35 && cold.frame === 180,
-      `${cold.wallSec.toFixed(3)} s for ${cold.expectedSec} s; drift on this first play ${fmt(cold)}`,
+      'Preview plays the full project duration in sync, first play right after opening (p95 < 45 ms, max < 125 ms)',
+      Math.abs(cold.wallSec - cold.expectedSec) < 0.35 && cold.frame === 180 && cold.p95DriftMs < 45 && cold.maxDriftMs < 125,
+      `${cold.wallSec.toFixed(3)} s for ${cold.expectedSec} s; ${fmt(cold)}`,
     );
     log(
       'Preview media stays in sync with the clock (p95 drift < 45 ms, max < 125 ms)',

@@ -1,16 +1,34 @@
 /**
- * Canvas preview of a Composition. Draws exactly the layers, crops, rectangles, opacities and text
- * that the export plan is compiled from; media elements are only used as frame/sample sources.
+ * Canvas preview of a Composition. Draws exactly the layers, crops, rectangles, opacities, motion
+ * and text that the export plan is compiled from; media elements are only used as frame/sample
+ * sources. Sound goes through Web Audio so gain above 100% previews the way it exports.
  */
-import { audioGain, isActive, sourceTimeSec, videoAlpha, type AudioLayer, type Composition, type VideoLayer } from '../model/composition';
+import {
+  audioGain,
+  isActive,
+  layerOffset,
+  overlayPos,
+  sourceTimeSec,
+  videoAlpha,
+  wipeCut,
+  type AudioLayer,
+  type Composition,
+  type VideoLayer,
+} from '../model/composition';
 import { drawText, layoutText, type TextLayout } from './textRaster';
 
 export interface PreviewSource {
   /** URL the webview can load (proxy if ready, else original) or null when offline. */
   url: string | null;
+  /** Reversed copy, once built. */
+  reversedUrl: string | null;
+  /** Noise-reduced copies of the sound by level, once built. */
+  denoisedUrls: Partial<Record<1 | 2 | 3, string>>;
   offline: boolean;
   /** Shown instead of the picture while a preview copy is being built for unplayable media. */
   pending: string | null;
+  /** Shown instead of a reversed clip while its reversed copy is being built. */
+  reversePending: string | null;
   /** Source dimensions the composition's crop rectangle refers to. */
   width: number;
   height: number;
@@ -24,6 +42,17 @@ interface Entry {
   url: string;
   failed: boolean;
   disposed: boolean;
+  gain: GainNode | null;
+}
+
+interface MediaLayer {
+  key: string;
+  /** Timing (start, source time, rate) of the media this element plays. */
+  layer: VideoLayer | AudioLayer;
+  /** Sound this element carries, if any. */
+  audio: AudioLayer | null;
+  url: string | null;
+  kind: 'v' | 'a';
 }
 
 export interface PreviewStats {
@@ -38,6 +67,22 @@ export interface PreviewStats {
 
 const HARD_SEEK_SEC = 0.3;
 const SETTLE_SEC = 0.35;
+const MIN_RATE = 0.0625;
+const MAX_RATE = 16;
+
+let sharedAudio: AudioContext | null | undefined;
+function audioContext(): AudioContext | null {
+  if (sharedAudio === undefined) {
+    try {
+      sharedAudio = new AudioContext();
+    } catch {
+      sharedAudio = null;
+    }
+  }
+  return sharedAudio;
+}
+
+const clampRate = (r: number): number => Math.min(MAX_RATE, Math.max(MIN_RATE, r));
 
 export class PreviewEngine {
   private ctx: CanvasRenderingContext2D;
@@ -116,51 +161,94 @@ export class PreviewEngine {
     return `${kind}:${id}`;
   }
 
-  private wanted(): Map<string, { kind: 'v' | 'a' | 'i'; assetId: string }> {
-    const want = new Map<string, { kind: 'v' | 'a' | 'i'; assetId: string }>();
-    if (!this.comp) return want;
-    const videoClipIds = new Set<string>();
+  /** URL of the media a layer needs: the reversed copy, a noise-reduced copy, or the normal source. */
+  private urlFor(assetId: string, reversed: boolean, denoise = 0): string | null {
+    const s = this.sources.get(assetId);
+    if (!s || s.offline) return null;
+    if (reversed) return s.reversedUrl;
+    if (denoise > 0) return s.denoisedUrls[denoise as 1 | 2 | 3] ?? s.url;
+    return s.url;
+  }
+
+  /** A noise-reduced copy is ready for this sound (it then plays from its own element). */
+  private hasDenoised(a: AudioLayer): boolean {
+    return a.denoise > 0 && !a.reversed && !!this.sources.get(a.assetId)?.denoisedUrls[a.denoise as 1 | 2 | 3];
+  }
+
+  private mediaLayers(): MediaLayer[] {
+    if (!this.comp) return [];
+    const audioByClip = new Map(this.comp.audio.map((a) => [a.clipId, a]));
+    const out: MediaLayer[] = [];
+    const claimed = new Set<string>();
     for (const l of this.comp.video) {
-      if (l.kind === 'image') want.set(this.keyFor('i', l.assetId), { kind: 'i', assetId: l.assetId });
-      else {
-        want.set(this.keyFor('v', l.clipId), { kind: 'v', assetId: l.assetId });
-        videoClipIds.add(l.clipId);
-      }
+      if (l.kind !== 'video') continue;
+      const a = audioByClip.get(l.clipId) ?? null;
+      const carries = a && !this.hasDenoised(a) ? a : null;
+      if (carries) claimed.add(carries.clipId);
+      out.push({ key: this.keyFor('v', l.clipId), layer: l, audio: carries, url: this.urlFor(l.assetId, l.reversed), kind: 'v' });
     }
     for (const a of this.comp.audio) {
-      if (!videoClipIds.has(a.clipId)) want.set(this.keyFor('a', a.clipId), { kind: 'a', assetId: a.assetId });
+      if (claimed.has(a.clipId)) continue;
+      out.push({ key: this.keyFor('a', a.clipId), layer: a, audio: a, url: this.urlFor(a.assetId, a.reversed, a.denoise), kind: 'a' });
     }
-    return want;
+    return out;
   }
 
   private reconcile(): void {
-    const want = this.wanted();
+    const want = new Map<string, { kind: 'v' | 'a' | 'i'; url: string; name: string; pending: boolean }>();
+    for (const m of this.mediaLayers()) {
+      if (!m.url) continue;
+      const src = this.sources.get(m.layer.assetId);
+      want.set(m.key, { kind: m.kind, url: m.url, name: src?.name ?? 'Media', pending: !!src?.pending });
+    }
+    for (const l of this.comp?.video ?? []) {
+      if (l.kind !== 'image') continue;
+      const url = this.urlFor(l.assetId, false);
+      const src = this.sources.get(l.assetId);
+      if (url) want.set(this.keyFor('i', l.assetId), { kind: 'i', url, name: src?.name ?? 'Image', pending: false });
+    }
     for (const [key, entry] of this.entries) {
       const w = want.get(key);
-      const url = w ? this.sources.get(w.assetId)?.url ?? null : null;
-      if (!w || url !== entry.url) {
+      if (!w || w.url !== entry.url) {
         this.dispose(entry);
         this.entries.delete(key);
       }
     }
     for (const [key, w] of want) {
       if (this.entries.has(key)) continue;
-      const src = this.sources.get(w.assetId);
-      if (!src?.url) continue;
       let el: MediaEl | HTMLImageElement;
+      let gain: GainNode | null = null;
       if (w.kind === 'i') {
         const img = new Image();
         img.decoding = 'async';
+        // CORS mode keeps the canvas readable (frame grabs, parity checks).
+        img.crossOrigin = 'anonymous';
         img.onload = () => this.draw();
         el = img;
       } else {
         const m = document.createElement(w.kind === 'v' ? 'video' : 'audio') as MediaEl;
         m.preload = 'auto';
+        // CORS mode lets the element feed Web Audio (gain above 100%).
+        m.crossOrigin = 'anonymous';
         if (m instanceof HTMLVideoElement) {
           m.playsInline = true;
           m.disablePictureInPicture = true;
         }
         m.muted = true;
+        const ac = audioContext();
+        if (ac) {
+          try {
+            gain = ac.createGain();
+            gain.gain.value = 0;
+            ac.createMediaElementSource(m).connect(gain);
+            gain.connect(ac.destination);
+            m.muted = false;
+            m.volume = 1;
+          } catch {
+            gain = null;
+            m.muted = true;
+          }
+        }
         m.addEventListener('seeked', () => !this.playing && this.draw());
         m.addEventListener('loadeddata', () => {
           if (!this.playing) {
@@ -170,14 +258,14 @@ export class PreviewEngine {
         });
         el = m;
       }
-      const entry: Entry = { el, url: src.url, failed: false, disposed: false };
+      const entry: Entry = { el, url: w.url, failed: false, disposed: false, gain };
       el.addEventListener('error', () => {
         if (entry.disposed) return;
         entry.failed = true;
         this.draw();
-        this.onError(`Preview can't play “${src.name}”. ${src.pending ? '' : 'A preview copy may be needed.'}`.trim());
+        this.onError(`Preview can't play “${w.name}”. ${w.pending ? '' : 'A preview copy may be needed.'}`.trim());
       });
-      el.src = src.url;
+      el.src = w.url;
       this.entries.set(key, entry);
     }
   }
@@ -189,6 +277,11 @@ export class PreviewEngine {
       el.pause();
       el.removeAttribute('src');
       el.load();
+      try {
+        entry.gain?.disconnect();
+      } catch {
+        /* already disconnected */
+      }
     } else el.src = '';
   }
 
@@ -196,6 +289,17 @@ export class PreviewEngine {
     this.pause();
     for (const e of this.entries.values()) this.dispose(e);
     this.entries.clear();
+  }
+
+  /** Apply a clip's gain (0..MAX_GAIN) to its element. */
+  private setGain(e: Entry, g: number) {
+    const el = e.el as MediaEl;
+    if (e.gain) {
+      e.gain.gain.value = g;
+    } else {
+      el.muted = g <= 0;
+      el.volume = Math.max(0, Math.min(1, g));
+    }
   }
 
   // ───────── transport ─────────
@@ -217,9 +321,17 @@ export class PreviewEngine {
   play(): void {
     if (!this.comp || this.playing || this.comp.durationTicks <= 0) return;
     if (this.frame >= this.comp.durationTicks - 1) this.frame = 0;
+    void audioContext()?.resume().catch(() => {});
     this.playing = true;
     this.onPlayState(true);
     this.startFrom(this.frame);
+  }
+
+  /** Park an element on a freeze frame (mid-frame time avoids boundary ambiguity). */
+  private park(el: HTMLMediaElement, layer: VideoLayer | AudioLayer) {
+    const target = layer.srcStartSec + 0.5 / this.comp!.fps;
+    if (!el.paused) el.pause();
+    if (el.readyState >= 1 && Math.abs(el.currentTime - target) > 0.25 / this.comp!.fps && !el.seeking) el.currentTime = target;
   }
 
   /**
@@ -230,22 +342,27 @@ export class PreviewEngine {
     const comp = this.comp!;
     const token = ++this.startToken;
     const actives: HTMLMediaElement[] = [];
-    let ref: { el: HTMLMediaElement; target: number } | null = null;
+    let ref: { el: HTMLMediaElement; target: number; rate: number } | null = null;
     for (const { key, layer, audio } of this.mediaLayers()) {
       const e = this.entries.get(key);
       if (!e || !(e.el instanceof HTMLMediaElement) || e.failed || !isActive(layer, f0)) continue;
+      if (layer.rate === 0) {
+        this.park(e.el, layer);
+        this.setGain(e, 0);
+        continue;
+      }
       const target = sourceTimeSec(layer, f0, comp.fps);
       e.el.currentTime = target;
-      e.el.playbackRate = 1;
-      e.el.muted = !audio;
-      e.el.volume = audio ? Math.max(0, Math.min(1, audioGain(audio, f0))) : 0;
+      e.el.playbackRate = clampRate(layer.rate);
+      e.el.preservesPitch = audio ? audio.keepPitch : true;
+      this.setGain(e, audio ? audioGain(audio, f0) : 0);
       actives.push(e.el);
-      if (!ref) ref = { el: e.el, target };
+      if (!ref) ref = { el: e.el, target, rate: layer.rate };
       this.playMeasured(e.el);
     }
     const go = () => {
       if (!this.playing || token !== this.startToken) return;
-      const lead = ref ? Math.max(0, Math.min(0.5, ref.el.currentTime - ref.target)) : 0;
+      const lead = ref ? Math.max(0, Math.min(0.5, (ref.el.currentTime - ref.target) / ref.rate)) : 0;
       this.clockStart = performance.now() - lead * 1000;
       this.frameAtStart = f0;
       this.settleAll();
@@ -314,16 +431,6 @@ export class PreviewEngine {
     for (const k of this.entries.keys()) this.settleUntil.set(k, until);
   }
 
-  private mediaLayers(): Array<{ key: string; layer: VideoLayer | AudioLayer; audio: AudioLayer | null }> {
-    if (!this.comp) return [];
-    const audioByClip = new Map(this.comp.audio.map((a) => [a.clipId, a]));
-    const out: Array<{ key: string; layer: VideoLayer | AudioLayer; audio: AudioLayer | null }> = [];
-    for (const l of this.comp.video) if (l.kind === 'video') out.push({ key: this.keyFor('v', l.clipId), layer: l, audio: audioByClip.get(l.clipId) ?? null });
-    const vids = new Set(this.comp.video.map((v) => v.clipId));
-    for (const a of this.comp.audio) if (!vids.has(a.clipId)) out.push({ key: this.keyFor('a', a.clipId), layer: a, audio: a });
-    return out;
-  }
-
   /** While paused: park every active element on the exact frame (mid-frame time avoids boundary ambiguity). */
   private syncPaused() {
     if (!this.comp) return;
@@ -332,7 +439,7 @@ export class PreviewEngine {
       const e = this.entries.get(key);
       if (!e || !(e.el instanceof HTMLMediaElement) || e.el.readyState < 1) continue;
       const f = isActive(layer, this.frame) ? this.frame : layer.startTicks;
-      const target = sourceTimeSec(layer, f + 0.5, fps);
+      const target = layer.rate === 0 ? layer.srcStartSec + 0.5 / fps : sourceTimeSec(layer, f + 0.5, fps);
       if (Math.abs(e.el.currentTime - target) > 0.25 / fps) e.el.currentTime = target;
     }
   }
@@ -354,39 +461,46 @@ export class PreviewEngine {
       const e = this.entries.get(key);
       if (!e || !(e.el instanceof HTMLMediaElement) || e.failed) continue;
       const el = e.el;
+      const rate = layer.rate;
       if (isActive(layer, f)) {
+        if (rate === 0) {
+          this.park(el, layer);
+          this.setGain(e, 0);
+          continue;
+        }
         const target = sourceTimeSec(layer, f, comp.fps);
-        const gain = audio ? audioGain(audio, f) : 0;
-        el.muted = !audio;
-        el.volume = Math.max(0, Math.min(1, gain));
+        this.setGain(e, audio ? audioGain(audio, f) : 0);
+        el.preservesPitch = audio ? audio.keepPitch : true;
         if (el.paused) {
           // Pre-roll was missed (e.g. after a seek): start now, a little ahead to absorb start-up lag.
-          el.currentTime = target + this.startLatency;
-          el.playbackRate = 1;
+          el.currentTime = target + this.startLatency * rate;
+          el.playbackRate = clampRate(rate);
           this.settleUntil.set(key, nowSec + SETTLE_SEC);
           this.playMeasured(el);
         } else {
           const drift = el.currentTime - target;
-          if (Math.abs(drift) > HARD_SEEK_SEC) {
-            el.currentTime = target + (drift < 0 ? this.startLatency * 0.5 : 0);
+          if (Math.abs(drift) > HARD_SEEK_SEC * Math.max(1, rate)) {
+            el.currentTime = target + (drift < 0 ? this.startLatency * 0.5 * rate : 0);
             this.settleUntil.set(key, nowSec + SETTLE_SEC);
-          } else if (Math.abs(drift) > 0.012) {
-            el.playbackRate = Math.max(0.9, Math.min(1.1, 1 - drift * 2.5));
-          } else el.playbackRate = 1;
+          } else if (Math.abs(drift) > 0.012 * Math.max(1, rate)) {
+            el.playbackRate = clampRate(Math.max(rate * 0.9, Math.min(rate * 1.1, rate - drift * 2.5)));
+          } else el.playbackRate = clampRate(rate);
           if (nowSec > (this.settleUntil.get(key) ?? 0)) {
-            this.stats.maxDriftSec = Math.max(this.stats.maxDriftSec, Math.abs(drift));
+            // Drift in timeline seconds, comparable across speeds.
+            const d = Math.abs(drift) / Math.max(rate, 1e-6);
+            this.stats.maxDriftSec = Math.max(this.stats.maxDriftSec, d);
             this.stats.samples++;
-            if (this.driftSamples.length < 50000) this.driftSamples.push(Math.abs(drift));
+            if (this.driftSamples.length < 50000) this.driftSamples.push(d);
           }
         }
       } else {
         const startsIn = (layer.startTicks - f) / comp.fps;
-        const t0 = layer.inTicks / comp.fps;
-        if (startsIn > 0 && startsIn <= this.startLatency) {
+        const t0 = layer.srcStartSec;
+        if (startsIn > 0 && startsIn <= this.startLatency && rate > 0) {
           // Start the element just early enough that it is really playing when its clip begins.
           if (el.paused && el.readyState >= 2) {
-            el.muted = true;
-            el.playbackRate = 1;
+            this.setGain(e, 0);
+            el.playbackRate = clampRate(rate);
             if (Math.abs(el.currentTime - t0) > 0.02) el.currentTime = t0;
             this.settleUntil.set(key, nowSec + startsIn + SETTLE_SEC);
             this.playMeasured(el);
@@ -394,7 +508,8 @@ export class PreviewEngine {
         } else {
           if (!el.paused) el.pause();
           // Park upcoming clips on their first frame shortly before they start.
-          if (startsIn > 0 && startsIn < 1.0 && Math.abs(el.currentTime - t0) > 0.05 && !el.seeking) el.currentTime = t0;
+          const park = rate === 0 ? t0 + 0.5 / comp.fps : t0;
+          if (startsIn > 0 && startsIn < 1.0 && Math.abs(el.currentTime - park) > 0.05 && !el.seeking) el.currentTime = park;
         }
       }
     }
@@ -414,13 +529,28 @@ export class PreviewEngine {
     ctx.fillStyle = comp.background;
     ctx.fillRect(0, 0, comp.width, comp.height);
     const f = Math.floor(this.frame);
+    const W = comp.width;
+    const H = comp.height;
     for (const layer of comp.video) {
       if (!isActive(layer, f)) continue;
+      const alpha = videoAlpha(layer, f);
+      if (alpha <= 0) continue;
+      if (layer.kind === 'solid') {
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = layer.color ?? '#000000';
+        ctx.fillRect(0, 0, W, H);
+        ctx.globalAlpha = 1;
+        continue;
+      }
       const src = this.sources.get(layer.assetId);
       const key = layer.kind === 'image' ? this.keyFor('i', layer.assetId) : this.keyFor('v', layer.clipId);
       const entry = this.entries.get(key);
       if (!src || src.offline || !src.url) {
         this.placeholder(layer, src?.name ?? 'Media', 'Media offline — relink to preview');
+        continue;
+      }
+      if (layer.reversed && !src.reversedUrl) {
+        this.placeholder(layer, src.name, src.reversePending ?? 'Building the reversed copy…');
         continue;
       }
       if (src.pending && (!entry || entry.failed)) {
@@ -446,13 +576,38 @@ export class PreviewEngine {
       // Crop is in source pixels; proxies are smaller, so scale the crop to the element's pixels.
       const kx = natW / Math.max(1, src.width);
       const ky = natH / Math.max(1, src.height);
-      ctx.globalAlpha = videoAlpha(layer, f);
+      const r = layer.rect;
+      const { dx, dy } = layerOffset(layer, f, W, H);
+      const wipe = wipeCut(layer, f, W, H);
+      // Mirror the FFmpeg graph: a wipe crops a doubled (padded) frame, which shifts where it is placed.
+      let adjX = 0;
+      let adjY = 0;
+      if (wipe) {
+        if (wipe.axis === 'x') adjX = wipe.keep === 'start' ? wipe.cut - r.w : wipe.cut;
+        else adjY = wipe.keep === 'start' ? wipe.cut - r.h : wipe.cut;
+      }
+      const ox = overlayPos(r.x + dx + adjX) - adjX;
+      const oy = overlayPos(r.y + dy + adjY) - adjY;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (wipe) {
+        ctx.beginPath();
+        if (wipe.axis === 'x') {
+          if (wipe.keep === 'start') ctx.rect(ox, oy, wipe.cut, r.h);
+          else ctx.rect(ox + wipe.cut, oy, r.w - wipe.cut, r.h);
+        } else if (wipe.keep === 'start') ctx.rect(ox, oy, r.w, wipe.cut);
+        else ctx.rect(ox, oy + wipe.cut, r.w, r.h - wipe.cut);
+        ctx.clip();
+      }
+      ctx.translate(ox + r.w / 2, oy + r.h / 2);
+      if (layer.rotation) ctx.rotate((layer.rotation * Math.PI) / 180);
+      if (layer.flipH || layer.flipV) ctx.scale(layer.flipH ? -1 : 1, layer.flipV ? -1 : 1);
       try {
-        ctx.drawImage(el, layer.crop.x * kx, layer.crop.y * ky, layer.crop.w * kx, layer.crop.h * ky, layer.rect.x, layer.rect.y, layer.rect.w, layer.rect.h);
+        ctx.drawImage(el, layer.crop.x * kx, layer.crop.y * ky, layer.crop.w * kx, layer.crop.h * ky, -layer.size.w / 2, -layer.size.h / 2, layer.size.w, layer.size.h);
       } catch {
         /* frame not decodable yet */
       }
-      ctx.globalAlpha = 1;
+      ctx.restore();
     }
     for (const o of comp.overlays) {
       if (!isActive(o, f)) continue;
@@ -509,7 +664,7 @@ export class PreviewEngine {
     }
     for (let i = comp.video.length - 1; i >= 0; i--) {
       const l = comp.video[i];
-      if (!isActive(l, f)) continue;
+      if (l.kind === 'solid' || !isActive(l, f)) continue;
       const r = l.rect;
       if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) return { kind: 'clip', id: l.clipId };
     }

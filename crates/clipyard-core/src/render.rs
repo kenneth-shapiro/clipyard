@@ -225,7 +225,8 @@ pub fn render(tools: &FfmpegTools, plan: &RenderPlan, work_dir: &Path, cancel: &
     if !out_dir.is_dir() {
         return Err(CoreError::NotFound(format!("The export folder {} doesn't exist.", out_dir.display())));
     }
-    for p in plan.video.iter().map(|l| &l.path).chain(plan.audio.iter().map(|l| &l.path)) {
+    let media = plan.video.iter().filter(|l| l.kind != "solid").map(|l| &l.path).chain(plan.audio.iter().map(|l| &l.path));
+    for p in media {
         if !Path::new(p).is_file() {
             return Err(CoreError::NotFound(format!("A source file is missing: {p}. Relink it and try again.")));
         }

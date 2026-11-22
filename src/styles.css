@@ -178,6 +178,9 @@ code {
   flex-wrap: wrap;
   align-items: center;
 }
+.insp-section .row-actions:not(:last-child) {
+  margin-bottom: 10px;
+}
 .divider {
   width: 1px;
   height: 22px;
@@ -1482,6 +1485,53 @@ code {
   bottom: 4px;
   font-size: 10px;
   color: #ffc4c4;
+}
+.clip-badges {
+  position: absolute;
+  left: 4px;
+  bottom: 3px;
+  z-index: 1;
+  display: flex;
+  gap: 3px;
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+}
+/* Audio lanes are short: keep badges clear of the name. */
+.clip.kind-audio .clip-badges {
+  left: auto;
+  right: 4px;
+  top: 3px;
+  bottom: auto;
+}
+.clip-badge {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(10, 11, 14, 0.78);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.clip.freeze .clip-body {
+  background-size: auto 100%;
+  background-repeat: repeat-x;
+  filter: saturate(0.6);
+}
+.xfade.xf-dipBlack {
+  background: linear-gradient(90deg, rgba(0, 0, 0, 0.2), rgba(0, 0, 0, 0.9), rgba(0, 0, 0, 0.2));
+}
+.xfade.xf-dipWhite {
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.7), rgba(255, 255, 255, 0.1));
+}
+.xfade.xf-slide,
+.xfade.xf-push,
+.xfade.xf-wipe {
+  background: repeating-linear-gradient(135deg, rgba(14, 15, 18, 0.8) 0 4px, rgba(14, 15, 18, 0.35) 4px 8px);
+}
+.btn.small.on {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .xfade {
   position: absolute;

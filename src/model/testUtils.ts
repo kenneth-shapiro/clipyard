@@ -26,6 +26,7 @@ export function fakeAsset(doc: ProjectDoc, opts: { kind?: AssetKind; durationSec
     proxyPath: null,
     thumbPath: null,
     stripPath: null,
+    wavePath: null,
   };
 }
 

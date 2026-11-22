@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState, type PointerEvent as RPointerEvent, type ReactNode, type WheelEvent as RWheelEvent } from 'react';
 import * as ops from '../model/ops';
 import { formatTimecode } from '../model/ticks';
-import type { Asset, CaptionCue, Clip, ProjectDoc, TextOverlay, Track } from '../model/types';
+import type { Asset, CaptionCue, Clip, ProjectDoc, TextOverlay, Track, TransitionKind } from '../model/types';
 import { backend } from '../platform/backend';
 import {
   apply,
@@ -20,6 +20,15 @@ import {
   type Selection,
 } from '../state/store';
 import { IconFit, IconGap, IconMagnet, IconMute, IconRipple, IconSplit, IconTrash, IconVolume, IconZoomIn, IconZoomOut } from './icons';
+
+const TRANSITION_NAMES: Record<TransitionKind, string> = {
+  crossfade: 'Dissolve',
+  dipBlack: 'Dip to black',
+  dipWhite: 'Dip to white',
+  slide: 'Slide',
+  push: 'Push',
+  wipe: 'Wipe',
+};
 
 const HEADER_W = 132;
 const RULER_H = 28;
@@ -501,18 +510,40 @@ function ClipItem({
   const { start, end } = clipGeometry(clip, drag);
   const dur = end - start;
   const w = Math.max(4, dur * pxPerTick);
-  const strip = asset.stripPath && !offline ? backend.mediaUrl(asset.stripPath) : null;
+  const isFreeze = clip.freezeTicks !== null;
+  const viewKind = clip.audioOnly ? 'audio' : asset.kind;
+  // Detached sound shows the video's waveform; a freeze frame shows its still.
+  const stripPath = clip.audioOnly ? asset.wavePath : isFreeze ? asset.thumbPath ?? asset.stripPath : asset.stripPath;
+  const strip = stripPath && !offline ? backend.mediaUrl(stripPath) : null;
   const xf = clip.transitionIn?.durationTicks ?? 0;
-  const audible = asset.hasAudio && !clip.muted && !muted;
+  const audible = asset.hasAudio && !clip.muted && !muted && !clip.audioDetached && !isFreeze;
+  const transitionName = clip.transitionIn ? TRANSITION_NAMES[clip.transitionIn.kind] : '';
+  const badges: Array<{ text: string; title: string }> = [];
+  if (isFreeze) badges.push({ text: '❚❚ Freeze', title: 'Freeze frame' });
+  if (!isFreeze && clip.speed !== 1) badges.push({ text: `${clip.speed}×`, title: `Speed ${clip.speed}×` });
+  if (clip.reversed) badges.push({ text: '◀ Rev', title: 'Plays in reverse' });
+  if (clip.audioDetached) badges.push({ text: '♪ off', title: 'Sound detached onto an audio track' });
+  if (clip.audioOnly) badges.push({ text: '⛓ Detached', title: clip.detachedFrom ? 'Sound detached from a video clip' : 'Sound detached from a deleted video clip' });
+  if (clip.denoise > 0 && audible) badges.push({ text: 'NR', title: 'Noise reduction' });
+  const described = [
+    `${asset.name}, ${clip.audioOnly ? 'detached sound' : isFreeze ? 'freeze frame' : `${asset.kind} clip`} from ${formatTimecode(start, fps)} for ${formatTimecode(dur, fps)}`,
+    offline && 'media offline',
+    clip.transitionIn && `${transitionName.toLowerCase()} in`,
+    !isFreeze && clip.speed !== 1 && `speed ${clip.speed}×`,
+    clip.reversed && 'reversed',
+    clip.audioDetached && 'sound detached',
+  ]
+    .filter(Boolean)
+    .join(', ');
   return (
     <div
-      className={`clip kind-${asset.kind}${selected ? ' selected' : ''}${offline ? ' offline' : ''}`}
+      className={`clip kind-${viewKind}${selected ? ' selected' : ''}${offline ? ' offline' : ''}${isFreeze ? ' freeze' : ''}`}
       style={{ left: start * pxPerTick, width: w }}
       onPointerDown={(e) => onMove(e, clip)}
     >
       <button
         className="clip-body"
-        aria-label={`${asset.name}, ${asset.kind} clip from ${formatTimecode(start, fps)} for ${formatTimecode(dur, fps)}${offline ? ', media offline' : ''}${clip.transitionIn ? ', crossfades in' : ''}`}
+        aria-label={described}
         aria-pressed={selected}
         onClick={() => select({ kind: 'clip', id: clip.id })}
         onFocus={() => select({ kind: 'clip', id: clip.id })}
@@ -522,7 +553,16 @@ function ClipItem({
           {asset.name}
           {clip.muted && asset.hasAudio ? ' · muted' : ''}
         </span>
-        {xf > 0 && <span className="xfade" style={{ width: xf * pxPerTick }} title={`Crossfade ${formatTimecode(xf, fps)}`} />}
+        {badges.length > 0 && w > 60 && (
+          <span className="clip-badges" aria-hidden="true">
+            {badges.map((b) => (
+              <span key={b.title} className="clip-badge" title={b.title}>
+                {b.text}
+              </span>
+            ))}
+          </span>
+        )}
+        {xf > 0 && <span className={`xfade xf-${clip.transitionIn!.kind}`} style={{ width: xf * pxPerTick }} title={`${transitionName} ${formatTimecode(xf, fps)}`} />}
         {audible && (clip.fadeInTicks > 0 || clip.fadeOutTicks > 0) && (
           <svg className="fades" width={w} height="100%" viewBox={`0 0 ${w} 10`} preserveAspectRatio="none" aria-hidden="true">
             <polyline
@@ -551,7 +591,11 @@ function GhostClip({ doc, drag, pxPerTick }: { doc: ProjectDoc; drag: Extract<Dr
   if (!clip) return null;
   const asset = doc.assets.find((a) => a.id === clip.assetId)!;
   return (
-    <div className={`clip kind-${asset.kind} ghost selected`} style={{ left: drag.start * pxPerTick, width: ops.clipDuration(clip) * pxPerTick }} aria-hidden="true">
+    <div
+      className={`clip kind-${clip.audioOnly ? 'audio' : asset.kind} ghost selected`}
+      style={{ left: drag.start * pxPerTick, width: ops.clipDuration(clip) * pxPerTick }}
+      aria-hidden="true"
+    >
       <span className="clip-body">
         <span className="clip-label">{asset.name}</span>
       </span>

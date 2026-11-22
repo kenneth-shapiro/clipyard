@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_DIMENSION: u32 = 16384;
 const HASH_CHUNK: u64 = 4 * 1024 * 1024;
@@ -36,6 +36,9 @@ pub struct MediaInfo {
     pub proxy_reason: Option<String>,
     pub thumb_path: Option<String>,
     pub strip_path: Option<String>,
+    /// Waveform of a video's sound (shown when that sound is detached onto an audio track).
+    #[serde(default)]
+    pub wave_path: Option<String>,
 }
 
 /// Fast content fingerprint: SHA-256 over the file size plus its first and last 4 MiB.
@@ -145,6 +148,7 @@ pub fn probe(tools: &FfmpegTools, path: &Path) -> CoreResult<MediaInfo> {
         proxy_reason: None,
         thumb_path: None,
         strip_path: None,
+        wave_path: None,
     };
 
     if let Some(vs) = video {
@@ -225,7 +229,7 @@ fn cache_key(info: &MediaInfo) -> String {
 }
 
 /// Just enough of a [`MediaInfo`] to locate and build cache files for already-imported media.
-fn stub_info(path: &Path, kind: &str, duration_sec: f64, hash: &str) -> MediaInfo {
+fn stub_info(path: &Path, kind: &str, has_audio: bool, duration_sec: f64, hash: &str) -> MediaInfo {
     MediaInfo {
         path: path.to_string_lossy().to_string(),
         name: String::new(),
@@ -236,7 +240,7 @@ fn stub_info(path: &Path, kind: &str, duration_sec: f64, hash: &str) -> MediaInf
         codec: String::new(),
         audio_codec: None,
         has_video: kind != "audio",
-        has_audio: kind == "audio",
+        has_audio: kind == "audio" || has_audio,
         source_fps: None,
         size_bytes: 0,
         hash: hash.to_string(),
@@ -244,16 +248,35 @@ fn stub_info(path: &Path, kind: &str, duration_sec: f64, hash: &str) -> MediaInf
         proxy_reason: None,
         thumb_path: None,
         strip_path: None,
+        wave_path: None,
     }
 }
 
-/// Rebuild the poster and filmstrip/waveform for media imported earlier, e.g. after the cache was
+/// Cached picture files for a media item.
+pub struct Thumbs {
+    pub thumb_path: Option<String>,
+    pub strip_path: Option<String>,
+    pub wave_path: Option<String>,
+}
+
+/// Rebuild the poster, filmstrip and waveforms for media imported earlier, e.g. after the cache was
 /// cleared or when the project was made on another computer. Files already cached are reused.
-/// Returns `(thumb_path, strip_path)`.
-pub fn ensure_thumbnails(tools: &FfmpegTools, path: &Path, kind: &str, duration_sec: f64, hash: &str, cache: &Path) -> (Option<String>, Option<String>) {
-    let mut info = stub_info(path, kind, duration_sec, hash);
+pub fn ensure_thumbnails(tools: &FfmpegTools, path: &Path, kind: &str, has_audio: bool, duration_sec: f64, hash: &str, cache: &Path) -> Thumbs {
+    let mut info = stub_info(path, kind, has_audio, duration_sec, hash);
     make_thumbnails(tools, &mut info, cache);
-    (info.thumb_path, info.strip_path)
+    Thumbs { thumb_path: info.thumb_path, strip_path: info.strip_path, wave_path: info.wave_path }
+}
+
+fn waveform(tools: &FfmpegTools, src: &OsString, out: &Path) -> bool {
+    if !out.is_file() {
+        let args: Vec<OsString> = vec![
+            "-i".into(), src.clone(), "-filter_complex".into(),
+            "[0:a:0]aformat=channel_layouts=mono,showwavespic=s=1200x72:colors=0x5fd4c4[wave]".into(),
+            "-map".into(), "[wave]".into(), "-frames:v".into(), "1".into(), out.as_os_str().to_owned(),
+        ];
+        run_quiet(tools, &args);
+    }
+    out.is_file()
 }
 
 fn run_quiet(tools: &FfmpegTools, args: &[OsString]) -> bool {
@@ -303,6 +326,10 @@ pub fn make_thumbnails(tools: &FfmpegTools, info: &mut MediaInfo, cache: &Path) 
             }
             info.thumb_path = thumb.is_file().then(|| thumb.to_string_lossy().to_string());
             info.strip_path = strip.is_file().then(|| strip.to_string_lossy().to_string());
+            if info.has_audio {
+                let wave = dir.join(format!("{key}_wave.png"));
+                info.wave_path = waveform(tools, &src, &wave).then(|| wave.to_string_lossy().to_string());
+            }
         }
         "image" => {
             let thumb = dir.join(format!("{key}_poster.jpg"));
@@ -315,15 +342,8 @@ pub fn make_thumbnails(tools: &FfmpegTools, info: &mut MediaInfo, cache: &Path) 
         }
         "audio" => {
             let wave = dir.join(format!("{key}_wave.png"));
-            if !wave.is_file() {
-                let args: Vec<OsString> = vec![
-                    "-i".into(), src, "-filter_complex".into(),
-                    "aformat=channel_layouts=mono,showwavespic=s=1200x72:colors=0x5fd4c4".into(),
-                    "-frames:v".into(), "1".into(), wave.clone().into(),
-                ];
-                run_quiet(tools, &args);
-            }
-            info.strip_path = wave.is_file().then(|| wave.to_string_lossy().to_string());
+            info.strip_path = waveform(tools, &src, &wave).then(|| wave.to_string_lossy().to_string());
+            info.wave_path = info.strip_path.clone();
         }
         _ => {}
     }
@@ -376,6 +396,173 @@ pub fn make_proxy(tools: &FfmpegTools, info: &MediaInfo, cache: &Path, cancel: &
     Ok(out)
 }
 
+// ───────────────────────────── derived copies (reverse, noise reduction) ─────────────────────────────
+
+const REVERSE_CHUNK_SEC: f64 = 2.0;
+
+/// Where a derived copy of a media item lives in the cache (named by content hash, like proxies).
+pub fn variant_path(info: &MediaInfo, cache: &Path, variant: &str) -> CoreResult<PathBuf> {
+    let key = cache_key(info);
+    let dir = cache.join("variants");
+    match variant {
+        "reverse" => Ok(dir.join(format!("{key}_rev.{}", if info.kind == "audio" || !info.has_video { "m4a" } else { "mp4" }))),
+        "denoise1" | "denoise2" | "denoise3" => Ok(dir.join(format!("{key}_{variant}.m4a"))),
+        _ => Err(CoreError::Invalid(format!("Unknown media variant “{variant}”."))),
+    }
+}
+
+/// Build a reversed or noise-reduced copy (reusing a cached one). Never touches the original.
+pub fn make_variant(tools: &FfmpegTools, info: &MediaInfo, cache: &Path, variant: &str, cancel: &AtomicBool, mut on_progress: impl FnMut(f64)) -> CoreResult<PathBuf> {
+    let out = variant_path(info, cache, variant)?;
+    if out.is_file() {
+        on_progress(1.0);
+        return Ok(out);
+    }
+    let dir = out.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| CoreError::from_io(&e, "create the cache folder"))?;
+    if variant == "reverse" {
+        make_reversed(tools, info, &out, cancel, on_progress)?;
+    } else {
+        let level = variant.trim_start_matches("denoise").parse::<u8>().unwrap_or(0);
+        make_denoised(tools, info, &out, level, cancel, on_progress)?;
+    }
+    Ok(out)
+}
+
+fn finish(tmp: &Path, out: &Path, what: &str) -> CoreResult<()> {
+    std::fs::rename(tmp, out).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        CoreError::from_io(&e, what)
+    })
+}
+
+/// The sound, noise-reduced with exactly the filter the export applies.
+fn make_denoised(tools: &FfmpegTools, info: &MediaInfo, out: &Path, level: u8, cancel: &AtomicBool, mut on_progress: impl FnMut(f64)) -> CoreResult<()> {
+    if !info.has_audio {
+        return Err(CoreError::Media("This media has no sound to clean up.".into()));
+    }
+    let filter = crate::filtergraph::denoise_filter(level).ok_or_else(|| CoreError::Invalid("Unknown noise reduction level.".into()))?;
+    disk::ensure_space(out.parent().unwrap(), (info.duration_sec * 30_000.0) as u64 + 16 * 1024 * 1024, "create a noise-reduced copy")?;
+    let tmp = out.with_extension("partial.m4a");
+    let args: Vec<OsString> = vec![
+        "-i".into(), OsString::from(&info.path), "-map".into(), "0:a:0".into(), "-vn".into(),
+        "-af".into(), filter.into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
+        "-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into(), tmp.clone().into(),
+    ];
+    let total = info.duration_sec.max(0.001);
+    if let Err(e) = run_ffmpeg(tools, &args, cancel, |p| on_progress((p.out_time_sec / total).clamp(0.0, 0.99))) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    finish(&tmp, out, "save the noise-reduced copy")?;
+    on_progress(1.0);
+    Ok(())
+}
+
+/// The whole media played backwards, picture and sound. Built in short chunks (each reversed in
+/// memory, then joined in reverse order) so long files never need to fit in memory at once.
+fn make_reversed(tools: &FfmpegTools, info: &MediaInfo, out: &Path, cancel: &AtomicBool, mut on_progress: impl FnMut(f64)) -> CoreResult<()> {
+    let video = info.kind != "audio" && info.has_video;
+    let audio = info.has_audio;
+    if !video && !audio {
+        return Err(CoreError::Media("This media has nothing to reverse.".into()));
+    }
+    let total = info.duration_sec.max(0.04);
+    let n = ((total / REVERSE_CHUNK_SEC).ceil() as usize).max(1);
+    let dir = out.parent().unwrap().to_path_buf();
+    let est = if video {
+        let fps = info.source_fps.unwrap_or(30.0).round().clamp(1.0, 240.0) as u32;
+        disk::estimate_export_bytes(info.width.max(2), info.height.max(2), fps, total, 16, 256)
+    } else {
+        (total * 400_000.0) as u64
+    };
+    // Chunks and the joined copy exist side by side for a moment.
+    disk::ensure_space(&dir, est * 2 + 64 * 1024 * 1024, "create a reversed copy")?;
+    let work = dir.join(format!(".rev-{}-{}", cache_key(info), std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|e| CoreError::from_io(&e, "create a temporary folder"))?;
+    let ext = if video { "mp4" } else { "m4a" };
+    let tmp = out.with_extension(format!("partial.{ext}"));
+    let result = (|| -> CoreResult<()> {
+        let mut list = String::new();
+        for j in 0..n {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(CoreError::Cancelled);
+            }
+            // Output chunk j is source chunk (n - 1 - j), reversed.
+            let start = (n - 1 - j) as f64 * REVERSE_CHUNK_SEC;
+            let chunk = work.join(format!("c{j:05}.{}", if video { "mkv" } else { "wav" }));
+            let mut args: Vec<OsString> = vec![
+                "-ss".into(), format!("{start:.6}").into(), "-t".into(), format!("{REVERSE_CHUNK_SEC:.3}").into(),
+                "-i".into(), OsString::from(&info.path),
+            ];
+            if video {
+                args.extend(["-map".into(), "0:v:0".into(), "-vf".into(), "reverse".into()]);
+                if tools.video_encoder == "libx264" {
+                    args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "16".into()]);
+                } else {
+                    args.extend(["-c:v".into(), "mpeg4".into(), "-q:v".into(), "2".into()]);
+                }
+                args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+            }
+            if audio {
+                args.extend([
+                    "-map".into(), "0:a:0".into(), "-af".into(), "areverse".into(),
+                    "-c:a".into(), "pcm_s16le".into(), "-ar".into(), "48000".into(), "-ac".into(), "2".into(),
+                ]);
+            }
+            args.extend(["-f".into(), (if video { "matroska" } else { "wav" }).into(), chunk.clone().into()]);
+            run_ffmpeg(tools, &args, cancel, |_| {})?;
+            list.push_str(&format!("file '{}'\n", chunk.file_name().unwrap().to_string_lossy()));
+            on_progress((j + 1) as f64 / n as f64 * 0.95);
+        }
+        let list_path = work.join("list.txt");
+        std::fs::write(&list_path, list).map_err(|e| CoreError::from_io(&e, "write a temporary file"))?;
+        let mut args: Vec<OsString> = vec!["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list_path.into()];
+        if video {
+            args.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
+        }
+        if audio {
+            // One AAC encode for the whole file (per-chunk AAC would add a gap at every join).
+            args.extend(["-map".into(), "0:a:0".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "256k".into()]);
+        }
+        args.extend(["-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into(), tmp.clone().into()]);
+        run_ffmpeg(tools, &args, cancel, |_| {})?;
+        finish(&tmp, out, "save the reversed copy")
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
+    on_progress(1.0);
+    Ok(())
+}
+
+/// Integrated loudness (LUFS, EBU R128) of `dur_sec` of a file's sound from `start_sec`.
+/// `None` when that stretch is silent.
+pub fn measure_loudness(tools: &FfmpegTools, path: &Path, start_sec: f64, dur_sec: f64) -> CoreResult<Option<f64>> {
+    if !path.is_file() {
+        return Err(CoreError::NotFound(format!("{} is missing.", path.display())));
+    }
+    let out = command(&tools.ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-ss", &format!("{:.6}", start_sec.max(0.0)), "-t", &format!("{:.6}", dur_sec.max(0.05)), "-i"])
+        .arg(path)
+        .args(["-vn", "-map", "0:a:0", "-af", "loudnorm=print_format=json", "-f", "null", "-"])
+        .output()
+        .map_err(|e| CoreError::FfmpegMissing(format!("Couldn't start FFmpeg: {e}")))?;
+    if !out.status.success() {
+        return Err(CoreError::Media("Couldn't read the sound of this clip.".into()));
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    let json = match (text.rfind('{'), text.rfind('}')) {
+        (Some(a), Some(b)) if b > a => &text[a..=b],
+        _ => return Err(CoreError::Media("FFmpeg did not report a loudness.".into())),
+    };
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|_| CoreError::Media("FFmpeg reported an unreadable loudness.".into()))?;
+    let i = v["input_i"].as_str().unwrap_or("-inf");
+    Ok(i.parse::<f64>().ok().filter(|x| x.is_finite() && *x > -70.0))
+}
+
 /// Probe + thumbnails in one step (what "import" does).
 pub fn import(tools: &FfmpegTools, path: &Path, cache: &Path) -> CoreResult<MediaInfo> {
     let mut info = probe(tools, path)?;
@@ -390,11 +577,12 @@ mod tests {
     #[test]
     fn cache_paths_never_come_from_project_text() {
         let cache = Path::new("C:/cache");
-        let good = stub_info(Path::new("C:/a.mp4"), "video", 1.0, "sha256p:0123456789ABCDEF0123456789abcdef0123");
+        let good = stub_info(Path::new("C:/a.mp4"), "video", false, 1.0, "sha256p:0123456789ABCDEF0123456789abcdef0123");
         assert_eq!(cache_key(&good), "0123456789abcdef01234567");
 
         for hash in ["sha256p:..\\..\\..\\..\\Windows\\evil", "sha256p:../../../../etc/x", "", "not-a-hash", "sha256p:12ab"] {
-            let bad = stub_info(Path::new("C:/a.mp4"), "video", 1.0, hash);
+            let bad = stub_info(Path::new("C:/a.mp4"), "video", false, 1.0, hash);
+            assert_eq!(variant_path(&bad, cache, "reverse").unwrap().parent().unwrap(), cache.join("variants"));
             let key = cache_key(&bad);
             assert_eq!(key.len(), 24, "{hash}");
             assert!(key.chars().all(|c| c.is_ascii_hexdigit()), "{hash} -> {key}");

@@ -8,7 +8,7 @@ import { createDoc, newId, type NewProjectOptions } from '../model/doc';
 import { commit, createHistory, mapAll, redo as historyRedo, undo as historyUndo, undoLabel, redoLabel, type History } from '../model/history';
 import * as ops from '../model/ops';
 import { baseName, dirName, parseProject, ProjectFileError, serializeProject } from '../model/projectFile';
-import { buildRenderPlan, exportProblems, outputSettings, type QualityPreset, type RasterizedOverlay } from '../model/renderPlan';
+import { buildRenderPlan, exportProblems, outputSettings, reversedAssetsNeeded, type QualityPreset, type RasterizedOverlay } from '../model/renderPlan';
 import { MAX_SRT_BYTES, parseSrt, writeSrt } from '../model/srt';
 import { durationSecToTicks, formatTimecode } from '../model/ticks';
 import { EditError, type Asset, type ProjectDoc, type RenderJob, type Ticks } from '../model/types';
@@ -43,6 +43,15 @@ export interface Selection {
   id: string;
 }
 export type ProxyState = 'none' | 'running' | 'ready' | 'failed';
+/** Derived media built on demand from the original: a reversed copy, or noise-reduced sound. */
+export type VariantKind = 'reverse' | 'denoise1' | 'denoise2' | 'denoise3';
+export interface VariantStatus {
+  state: 'running' | 'ready' | 'failed';
+  progress: number;
+  path: string | null;
+  jobId: string | null;
+  error: string | null;
+}
 export interface AssetStatus {
   offline: boolean;
   needsProxy: boolean;
@@ -51,6 +60,7 @@ export interface AssetStatus {
   proxyProgress: number;
   proxyError: string | null;
   jobId: string | null;
+  variants: Partial<Record<VariantKind, VariantStatus>>;
 }
 export interface Toast {
   id: number;
@@ -97,6 +107,8 @@ export interface EditorState {
   dropHover: boolean;
   timelineHeight: number;
   leftTab: 'media' | 'text' | 'captions';
+  /** Something has been copied (enables Paste). */
+  clipboardReady: boolean;
 }
 
 const idleExport: ExportState = { phase: 'idle', job: null, note: null, errorKind: null, outcome: null, startedAt: 0 };
@@ -124,6 +136,7 @@ export const store = new Store<EditorState>({
   dropHover: false,
   timelineHeight: typeof window === 'undefined' ? 300 : Math.max(220, Math.min(330, Math.round(window.innerHeight * 0.36))),
   leftTab: 'media',
+  clipboardReady: false,
 });
 
 /** Playhead lives in its own store so 60 fps updates don't re-render the whole editor. */
@@ -256,6 +269,7 @@ function afterChange() {
   }
   if (playhead() > d.project.durationTicks) seek(d.project.durationTicks);
   scheduleAutosave();
+  ensureVariants();
 }
 
 export function undo() {
@@ -385,7 +399,7 @@ export function forgetRecent(path: string) {
 // ───────────────────────────── projects ─────────────────────────────
 
 function statusFor(): AssetStatus {
-  return { offline: false, needsProxy: false, proxyReason: null, proxy: 'none', proxyProgress: 0, proxyError: null, jobId: null };
+  return { offline: false, needsProxy: false, proxyReason: null, proxy: 'none', proxyProgress: 0, proxyError: null, jobId: null, variants: {} };
 }
 
 async function confirmDiscard(action: string): Promise<boolean> {
@@ -414,8 +428,10 @@ async function openDoc(doc: ProjectDoc, projectPath: string | null, opts: { dirt
         projectDir: projectPath ? dirName(projectPath) : null,
         proxyPath: a.proxyPath,
         kind: a.kind,
+        hasAudio: a.hasAudio,
         thumbPath: a.thumbPath,
         stripPath: a.stripPath,
+        wavePath: a.wavePath,
       })),
     );
     let moved = 0;
@@ -440,7 +456,7 @@ async function openDoc(doc: ProjectDoc, projectPath: string | null, opts: { dirt
   // Thumbnails missing from the cache are rebuilt in the background; until then the bin and
   // timeline show the kind icon. That's display state, so it never counts as an unsaved change.
   let shown = working;
-  for (const id of thumbRegen) shown = ops.patchAsset(shown, id, { thumbPath: null, stripPath: null });
+  for (const id of thumbRegen) shown = ops.patchAsset(shown, id, { thumbPath: null, stripPath: null, wavePath: null });
   if (shown !== working) revs.set(shown, revOf(working));
   const history = createHistory(shown);
   // Recovered edits and auto-fixed paths (moved media) count as unsaved changes.
@@ -464,6 +480,7 @@ async function openDoc(doc: ProjectDoc, projectPath: string | null, opts: { dirt
     void startProxy(id);
   }
   if (thumbRegen.length) void rebuildThumbnails(thumbRegen);
+  ensureVariants();
   if (opts.dirty) scheduleAutosave();
 }
 
@@ -473,10 +490,10 @@ async function rebuildThumbnails(ids: string[]) {
   if (!d) return;
   const items = d.assets
     .filter((a) => ids.includes(a.id))
-    .map((a) => ({ id: a.id, path: a.localPath, kind: a.kind, durationSec: a.durationSec, hash: a.hash }));
+    .map((a) => ({ id: a.id, path: a.localPath, kind: a.kind, hasAudio: a.hasAudio, durationSec: a.durationSec, hash: a.hash }));
   try {
     const results = await backend.ensureThumbnails(items);
-    mapDocs((x) => results.reduce((n, r) => ops.patchAsset(n, r.id, { thumbPath: r.thumbPath, stripPath: r.stripPath }), x));
+    mapDocs((x) => results.reduce((n, r) => ops.patchAsset(n, r.id, { thumbPath: r.thumbPath, stripPath: r.stripPath, wavePath: r.wavePath }), x));
   } catch {
     /* thumbnails are cosmetic: the bin keeps showing the kind icon */
   }
@@ -648,6 +665,7 @@ export function mediaInfoToAsset(info: MediaInfo, fps: number, id = newId('ast')
     proxyPath: null,
     thumbPath: info.thumbPath,
     stripPath: info.stripPath,
+    wavePath: info.wavePath,
   };
 }
 
@@ -670,6 +688,7 @@ function assetToMediaInfo(a: Asset, reason: string | null): MediaInfo {
     proxyReason: reason,
     thumbPath: a.thumbPath,
     stripPath: a.stripPath,
+    wavePath: a.wavePath,
   };
 }
 
@@ -754,6 +773,78 @@ export async function startProxy(assetId: string) {
 export async function cancelProxy(assetId: string) {
   const job = store.get().assetStatus[assetId]?.jobId;
   if (job) await backend.cancelJob(job);
+}
+
+// ───────────────────────────── derived media (reversed / noise-reduced copies) ─────────────────────────────
+
+const variantJobs = new Map<string, Promise<string>>();
+
+function setVariant(assetId: string, kind: VariantKind, patch: Partial<VariantStatus>) {
+  store.set((s) => {
+    const st = s.assetStatus[assetId] ?? statusFor();
+    const cur: VariantStatus = st.variants[kind] ?? { state: 'running', progress: 0, path: null, jobId: null, error: null };
+    return { assetStatus: { ...s.assetStatus, [assetId]: { ...st, variants: { ...st.variants, [kind]: { ...cur, ...patch } } } } };
+  });
+}
+
+/**
+ * Build (or find in the cache) a derived copy of an asset. Concurrent requests share one job.
+ * Resolves with the copy's path; rejects when the job fails or is cancelled.
+ */
+export function startVariant(assetId: string, kind: VariantKind): Promise<string> {
+  const key = `${assetId}:${kind}`;
+  const running = variantJobs.get(key);
+  if (running) return running;
+  const a = docOf(store.get())?.assets.find((x) => x.id === assetId);
+  if (!a) return Promise.reject(new Error('That media item no longer exists.'));
+  const jobId = newId('variant');
+  setVariant(assetId, kind, { state: 'running', progress: 0, jobId, error: null });
+  const job = backend
+    .startVariant(jobId, assetToMediaInfo(a, null), kind)
+    .then((path) => {
+      setVariant(assetId, kind, { state: 'ready', progress: 1, path, jobId: null });
+      return path;
+    })
+    .catch((e) => {
+      const cancelled = errorKind(e) === 'cancelled';
+      setVariant(assetId, kind, { state: 'failed', jobId: null, error: cancelled ? 'Cancelled.' : errorMessage(e) });
+      if (!cancelled) toast('error', `Couldn't build the ${kind === 'reverse' ? 'reversed' : 'noise-reduced'} copy of “${a.name}”: ${errorMessage(e)}`);
+      throw e;
+    })
+    .finally(() => variantJobs.delete(key));
+  variantJobs.set(key, job);
+  return job;
+}
+
+/** Start building every derived copy the current edit needs for preview (no-op when already built or running). */
+export function ensureVariants() {
+  const s = store.get();
+  const d = docOf(s);
+  if (!d || !isDesktop()) return;
+  const assets = new Map(d.assets.map((a) => [a.id, a]));
+  const needed = new Set<string>();
+  for (const c of d.clips) {
+    const a = assets.get(c.assetId);
+    if (!a || s.assetStatus[a.id]?.offline || c.freezeTicks !== null) continue;
+    if (c.reversed && a.kind !== 'image') needed.add(`${a.id}:reverse`);
+    if (c.denoise > 0 && a.hasAudio && !c.reversed && !c.audioDetached) needed.add(`${a.id}:denoise${c.denoise}`);
+  }
+  for (const key of needed) {
+    const [assetId, kind] = key.split(':') as [string, VariantKind];
+    const v = s.assetStatus[assetId]?.variants[kind];
+    if (v && (v.state === 'running' || v.state === 'ready' || v.state === 'failed')) continue;
+    void startVariant(assetId, kind).catch(() => {});
+  }
+}
+
+export async function cancelVariant(assetId: string, kind: VariantKind) {
+  const job = store.get().assetStatus[assetId]?.variants[kind]?.jobId;
+  if (job) await backend.cancelJob(job);
+}
+
+/** Try a failed copy again. */
+export function retryVariant(assetId: string, kind: VariantKind) {
+  void startVariant(assetId, kind).catch(() => {});
 }
 
 export function addAssetToTimeline(assetId: string, opts: ops.AddClipOptions = {}) {
@@ -940,6 +1031,184 @@ export function moveSelectionToTrack(dir: -1 | 1) {
   apply('Move to track', (x) => ops.moveClip(x, clip.id, clip.startTicks, target.id));
 }
 
+function selectedClipId(action: string): string | null {
+  const sel = store.get().selection;
+  if (sel?.kind === 'clip') return sel.id;
+  toast('info', `Select a clip to ${action}.`);
+  return null;
+}
+
+export function setClipSpeed(clipId: string, speed: number, coalesce = true) {
+  apply('Speed', (d) => ops.setSpeed(d, clipId, speed), coalesce ? `speed:${clipId}` : null);
+}
+
+export function setClipReversed(clipId: string, reversed: boolean) {
+  if (apply(reversed ? 'Reverse clip' : 'Play clip forwards', (d) => ops.setReversed(d, clipId, reversed)) && reversed) {
+    toast('info', 'Building a reversed copy for this clip. It plays backwards as soon as the copy is ready.');
+  }
+}
+
+export function freezeAtPlayhead(clipId?: string) {
+  const id = clipId ?? selectedClipId('freeze a frame');
+  if (!id) return;
+  const at = Math.floor(playhead());
+  let freezeId = '';
+  const ok = apply('Freeze frame', (d) => {
+    const r = ops.freezeFrame(d, id, at, ops.DEFAULT_FREEZE_SEC * d.project.fps);
+    freezeId = r.freezeId;
+    return r.doc;
+  });
+  if (ok && freezeId) select({ kind: 'clip', id: freezeId });
+}
+
+export function detachClipAudio(clipId?: string) {
+  const id = clipId ?? selectedClipId('detach its sound');
+  if (!id) return;
+  let audioId = '';
+  const ok = apply('Detach audio', (d) => {
+    const r = ops.detachAudio(d, id);
+    audioId = r.audioClipId;
+    return r.doc;
+  });
+  if (ok) toast('success', 'Sound detached onto an audio track.', { label: 'Select it', run: () => select({ kind: 'clip', id: audioId }) });
+}
+
+export function reattachClipAudio(clipId?: string) {
+  const id = clipId ?? selectedClipId('re-attach its sound');
+  if (!id) return;
+  const d = currentDoc();
+  const clip = d.clips.find((c) => c.id === id);
+  const videoId = clip?.audioOnly ? clip.detachedFrom : id;
+  if (apply('Re-attach audio', (x) => ops.reattachAudio(x, id)) && videoId) select({ kind: 'clip', id: videoId });
+}
+
+/** Detach the selected video clip's sound, or re-attach it (from either the video or the detached audio). */
+export function toggleDetachSelection() {
+  const id = selectedClipId('detach or re-attach its sound');
+  if (!id) return;
+  const clip = currentDoc().clips.find((c) => c.id === id);
+  if (!clip) return;
+  if (clip.audioOnly || clip.audioDetached) reattachClipAudio(id);
+  else detachClipAudio(id);
+}
+
+/** Target integrated loudness for "Normalize": the common level for short-form platforms. */
+export const NORMALIZE_TARGET_LUFS = -14;
+
+/** Measure a clip's loudness and set its volume so it plays at NORMALIZE_TARGET_LUFS. */
+export async function normalizeClipLoudness(clipId: string): Promise<boolean> {
+  const d = currentDoc();
+  const clip = d.clips.find((c) => c.id === clipId);
+  const asset = clip && d.assets.find((a) => a.id === clip.assetId);
+  if (!clip || !asset || !asset.hasAudio) return false;
+  if (!requireFfmpeg()) return false;
+  const fps = d.project.fps;
+  const lo = Math.min(clip.inTicks, clip.outTicks);
+  const span = Math.abs(clip.outTicks - clip.inTicks);
+  store.set({ busy: 'Measuring loudness…' });
+  try {
+    const lufs = await backend.measureLoudness(asset.localPath, lo / fps, span / fps);
+    if (lufs === null) {
+      toast('info', 'This clip is silent, so there is nothing to normalise.');
+      return false;
+    }
+    const gain = Math.min(ops.MAX_GAIN, 10 ** ((NORMALIZE_TARGET_LUFS - lufs) / 20));
+    const ok = apply('Normalize loudness', (x) => ops.updateClip(x, clipId, { volume: gain, muted: false }));
+    if (ok) {
+      const db = 20 * Math.log10(gain);
+      const capped = gain >= ops.MAX_GAIN - 1e-6;
+      toast('success', `Measured ${lufs.toFixed(1)} LUFS; volume set to ${db >= 0 ? '+' : ''}${db.toFixed(1)} dB${capped ? ' (the maximum boost)' : ''}.`);
+    }
+    return ok;
+  } catch (e) {
+    toast('error', `Couldn't measure loudness: ${errorMessage(e)}`);
+    return false;
+  } finally {
+    store.set({ busy: null });
+  }
+}
+
+export function applyTransitionToTrack(clipId: string) {
+  const d = currentDoc();
+  const clip = d.clips.find((c) => c.id === clipId);
+  const t = clip?.transitionIn;
+  if (!clip || !t) return;
+  let result = { applied: 0, skipped: 0 };
+  const ok = apply('Apply transition to all', (x) => {
+    const r = ops.applyTransitionToTrack(x, clip.trackId, t.durationTicks, { kind: t.kind, direction: t.direction });
+    result = r;
+    return r.doc;
+  });
+  if (ok) toast('info', `Transition applied to ${result.applied} cut${result.applied === 1 ? '' : 's'}${result.skipped ? `; ${result.skipped} skipped (gaps or clips too short)` : ''}.`);
+}
+
+// ── clipboard ──
+
+let clipboard: ops.ClipboardPayload | null = null;
+
+export function hasClipboard(): boolean {
+  return !!clipboard;
+}
+
+/** The selected clip (with its detached sound, if any) or text, ready to paste. */
+function selectionPayload(): ops.ClipboardPayload | null {
+  const sel = store.get().selection;
+  const d = docOf(store.get());
+  if (!sel || !d || sel.kind === 'caption') return null;
+  if (sel.kind === 'text') return d.textOverlays.some((t) => t.id === sel.id) ? ops.copyItems(d, [], [sel.id]) : null;
+  if (!d.clips.some((c) => c.id === sel.id)) return null;
+  const ids = [sel.id, ...d.clips.filter((c) => c.audioOnly && c.detachedFrom === sel.id).map((c) => c.id)];
+  return ops.copyItems(d, ids);
+}
+
+export function copySelection(): boolean {
+  const payload = selectionPayload();
+  if (!payload) {
+    toast('info', 'Select a clip or text to copy.');
+    return false;
+  }
+  clipboard = payload;
+  store.set({ clipboardReady: true });
+  toast('info', payload.texts.length ? 'Text copied.' : 'Clip copied.');
+  return true;
+}
+
+export function cutSelection() {
+  if (!copySelection()) return;
+  deleteSelection(false);
+}
+
+function pastePayload(payload: ops.ClipboardPayload, at: Ticks, label: string) {
+  let first: Selection | null = null;
+  const ok = apply(label, (d) => {
+    const r = ops.pasteItems(d, payload, at);
+    first = r.clipIds.length ? { kind: 'clip', id: r.clipIds[0] } : r.textIds.length ? { kind: 'text', id: r.textIds[0] } : null;
+    return r.doc;
+  });
+  if (ok && first) select(first);
+}
+
+/** Paste at the playhead (or `at`). */
+export function pasteClipboard(at = Math.floor(playhead())) {
+  if (!clipboard) {
+    toast('info', 'Copy a clip or text first.');
+    return;
+  }
+  pastePayload(clipboard, at, 'Paste');
+}
+
+/** Place a copy of the selection right after itself (the clipboard is left alone). */
+export function duplicateSelection() {
+  const payload = selectionPayload();
+  if (!payload) {
+    toast('info', 'Select a clip or text to duplicate.');
+    return;
+  }
+  const first = payload.clips.find((c) => !c.audioOnly) ?? payload.clips[0];
+  const end = first ? ops.clipEnd(first) : payload.texts[0].endTicks;
+  pastePayload(payload, end, 'Duplicate');
+}
+
 export function addTextAtPlayhead(preset: 'title' | 'lower' | 'plain' = 'plain') {
   let id = '';
   apply('Add text', (d) => {
@@ -1005,9 +1274,17 @@ export async function startExport(outputPath: string, quality: QualityPreset): P
   store.set({ export: { ...idleExport, phase: 'preparing', note: 'Preparing text and captions…', startedAt } });
   try {
     const comp = buildComposition(d);
+    // Reversed clips export from a reversed copy of the original (built now if the cache lost it).
+    const reversedPaths = new Map<string, string>();
+    const needed = reversedAssetsNeeded(comp);
+    for (const [i, id] of needed.entries()) {
+      store.set({ export: { ...idleExport, phase: 'preparing', note: `Preparing reversed clips (${i + 1} of ${needed.length})…`, startedAt } });
+      reversedPaths.set(id, await startVariant(id, 'reverse'));
+    }
+    store.set({ export: { ...idleExport, phase: 'preparing', note: 'Preparing text and captions…', startedAt } });
     const raster = new Map<string, RasterizedOverlay>();
     for (const o of comp.overlays) raster.set(o.id, await rasterizeOverlay(o.spec));
-    const plan = buildRenderPlan(d, comp, raster, outputSettings(outputPath, quality));
+    const plan = buildRenderPlan(d, comp, raster, outputSettings(outputPath, quality), reversedPaths);
     const job: RenderJob = {
       id: newId('render'),
       snapshot: { ...plan, overlays: plan.overlays.map(({ pngBase64: _b, ...o }) => o) },
@@ -1155,7 +1432,16 @@ export async function initApp() {
   void backend.onProxyProgress(({ jobId, progress }) => {
     const st = store.get().assetStatus;
     const entry = Object.entries(st).find(([, v]) => v.jobId === jobId);
-    if (entry) store.set({ assetStatus: { ...st, [entry[0]]: { ...entry[1], proxyProgress: progress } } });
+    if (entry) {
+      store.set({ assetStatus: { ...st, [entry[0]]: { ...entry[1], proxyProgress: progress } } });
+      return;
+    }
+    // Derived copies (reversed / noise-reduced) report on the same channel.
+    for (const [assetId, v] of Object.entries(st)) {
+      for (const [kind, vs] of Object.entries(v.variants)) {
+        if (vs?.jobId === jobId) setVariant(assetId, kind as VariantKind, { progress });
+      }
+    }
   });
   void backend.onFileDrop(
     (paths) => {
@@ -1215,6 +1501,18 @@ function exposeTestHooks() {
       closeProject,
       restoreRecovery,
       discardRecovery,
+      setClipSpeed,
+      setClipReversed,
+      freezeAtPlayhead,
+      detachClipAudio,
+      reattachClipAudio,
+      normalizeClipLoudness,
+      applyTransitionToTrack,
+      copySelection,
+      cutSelection,
+      pasteClipboard,
+      duplicateSelection,
+      startVariant,
     },
     engine: () => engine,
     isDirty: () => isDirty(store.get()),

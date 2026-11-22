@@ -2,16 +2,29 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { dimensionsFor, resolutionOf, type ResolutionPreset } from '../model/doc';
 import * as ops from '../model/ops';
 import { formatSeconds, formatTimecode } from '../model/ticks';
-import type { AspectPreset, CaptionCue, Clip, ProjectDoc, TextAlign, TextOverlay } from '../model/types';
+import type { AspectPreset, CaptionCue, Clip, DenoiseLevel, ProjectDoc, TextAlign, TextOverlay, TransitionDirection, TransitionKind } from '../model/types';
 import {
   apply,
+  applyTransitionToTrack,
+  cancelVariant,
   deleteSelection,
+  detachClipAudio,
   docOf,
+  duplicateSelection,
+  freezeAtPlayhead,
   moveSelectionToTrack,
+  normalizeClipLoudness,
+  NORMALIZE_TARGET_LUFS,
+  reattachClipAudio,
   reorderSelection,
+  retryVariant,
+  select,
+  setClipReversed,
+  setClipSpeed,
   splitAtPlayhead,
   trimSelectionToPlayhead,
   useEditor,
+  type VariantKind,
 } from '../state/store';
 import { ColorField, Segmented, SliderField, TimecodeInput, Toggle } from './fields';
 import { IconArrowDown, IconArrowUp, IconChevronLeft, IconChevronRight, IconRipple, IconSplit, IconTrash } from './icons';
@@ -128,6 +141,49 @@ function ProjectInspector({ doc }: { doc: ProjectDoc }) {
   );
 }
 
+/** Progress / failure of a derived copy (reversed or noise-reduced) the clip is waiting for. */
+function VariantNote({ assetId, kind, what }: { assetId: string; kind: VariantKind; what: string }) {
+  const v = useEditor((s) => s.assetStatus[assetId]?.variants[kind]);
+  if (!v || v.state === 'ready') return null;
+  if (v.state === 'running') {
+    return (
+      <p className="panel-hint" role="status">
+        Building the {what}… {Math.round(v.progress * 100)}%{' '}
+        <button className="link-btn" onClick={() => void cancelVariant(assetId, kind)}>
+          Cancel
+        </button>
+      </p>
+    );
+  }
+  return (
+    <p className="notice warn">
+      The {what} couldn't be built: {v.error}{' '}
+      <button className="link-btn" onClick={() => retryVariant(assetId, kind)}>
+        Try again
+      </button>
+    </p>
+  );
+}
+
+const TRANSITION_LABELS: Record<TransitionKind, string> = {
+  crossfade: 'Dissolve',
+  dipBlack: 'Dip to black',
+  dipWhite: 'Dip to white',
+  slide: 'Slide',
+  push: 'Push',
+  wipe: 'Wipe',
+};
+
+const DIRECTION_OPTIONS: Array<{ value: TransitionDirection; label: string; title: string }> = [
+  { value: 'left', label: '←', title: 'Towards the left' },
+  { value: 'right', label: '→', title: 'Towards the right' },
+  { value: 'up', label: '↑', title: 'Upwards' },
+  { value: 'down', label: '↓', title: 'Downwards' },
+];
+
+const toDb = (gain: number): number => (gain <= 0.001 ? -60 : Math.max(-60, Math.round(20 * Math.log10(gain) * 10) / 10));
+const fromDb = (db: number): number => (db <= -60 ? 0 : 10 ** (db / 20));
+
 function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
   const asset = doc.assets.find((a) => a.id === clip.assetId)!;
   const fps = doc.project.fps;
@@ -136,16 +192,42 @@ function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
   const idx = list.findIndex((c) => c.id === clip.id);
   const prev = list[idx - 1];
   const track = doc.tracks.find((t) => t.id === clip.trackId)!;
-  const isVisual = asset.kind !== 'audio';
+  const isFreeze = clip.freezeTicks !== null;
+  const isVisual = asset.kind !== 'audio' && !clip.audioOnly;
   const limit = asset.kind === 'image' ? ops.MAX_IMAGE_SEC * fps : asset.durationTicks;
   const touching = prev && (ops.clipEnd(prev) === clip.startTicks || !!clip.transitionIn);
   const key = (k: string) => `clip:${clip.id}:${k}`;
   const upd = (label: string, patch: ops.ClipPatch, k: string) => apply(label, (d) => ops.updateClip(d, clip.id, patch), key(k));
+  // Sound this clip plays itself (not detached, not a freeze frame).
+  const playsSound = asset.hasAudio && !isFreeze && !clip.audioDetached;
+  const sourceVideo = clip.audioOnly && clip.detachedFrom ? doc.clips.find((c) => c.id === clip.detachedFrom) : undefined;
+  const detachedClips = clip.audioDetached ? doc.clips.filter((c) => c.audioOnly && c.detachedFrom === clip.id) : [];
+  const kindLabel = clip.audioOnly
+    ? 'Detached sound'
+    : isFreeze
+      ? 'Freeze frame'
+      : asset.kind === 'video'
+        ? 'Video clip'
+        : asset.kind === 'audio'
+          ? 'Audio clip'
+          : 'Image clip';
+  const xfMax = prev ? Math.max(1, Math.min(ops.MAX_TRANSITION_SEC * fps, Math.min(dur, ops.clipDuration(prev)) - 1)) : 1;
+  const transition = clip.transitionIn;
+  const setTransitionKind = (kind: TransitionKind | 'none') => {
+    if (kind === 'none') apply('Remove transition', (d) => ops.setTransition(d, clip.id, 0));
+    else {
+      const d0 = transition?.durationTicks ?? Math.min(Math.round(fps / 2), xfMax);
+      const d = kind === 'dipBlack' || kind === 'dipWhite' ? Math.max(2, d0) : d0;
+      apply(transition ? 'Change transition' : 'Add transition', (x) => ops.setTransition(x, clip.id, d, { kind }));
+    }
+  };
 
   return (
     <div className="insp">
       <header className="insp-head">
-        <span className="insp-kind">{asset.kind === 'video' ? 'Video clip' : asset.kind === 'audio' ? 'Audio clip' : 'Image clip'} · {track.name}</span>
+        <span className="insp-kind">
+          {kindLabel} · {track.name}
+        </span>
         <h2 title={asset.localPath}>{asset.name}</h2>
       </header>
       <div className="insp-toolbar" role="toolbar" aria-label="Clip actions">
@@ -163,6 +245,9 @@ function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
         </button>
         <button className="icon-btn" onClick={() => moveSelectionToTrack(1)} aria-label="Move to track below" title="Move to track below (Alt+Down)">
           <IconArrowDown />
+        </button>
+        <button className="icon-btn" onClick={duplicateSelection} aria-label="Duplicate clip" title="Duplicate (Ctrl+D)">
+          ⧉
         </button>
         <button className="icon-btn" onClick={() => deleteSelection(true)} aria-label="Ripple delete" title="Delete and close gap (Shift+Delete)">
           <IconRipple />
@@ -185,27 +270,47 @@ function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
         </div>
         {asset.kind !== 'image' && (
           <div className="source-bar" aria-hidden="true">
-            <span style={{ left: `${(clip.inTicks / limit) * 100}%`, width: `${(dur / limit) * 100}%` }} />
+            <span style={{ left: `${(clip.inTicks / limit) * 100}%`, width: `${(Math.max(1, clip.outTicks - clip.inTicks) / limit) * 100}%` }} />
           </div>
         )}
         <TimecodeInput label="Starts at (timeline)" value={clip.startTicks} fps={fps} onCommit={(t) => apply('Move clip', (d) => ops.moveClip(d, clip.id, t))} />
-        <div className="two-col">
-          <TimecodeInput
-            label="Source in"
-            value={clip.inTicks}
-            fps={fps}
-            max={clip.outTicks - 1}
-            onCommit={(t) => apply('Set in point', (d) => ops.setClipSource(d, clip.id, t, clip.outTicks))}
-          />
-          <TimecodeInput
-            label="Source out"
-            value={clip.outTicks}
-            fps={fps}
-            min={clip.inTicks + 1}
-            max={limit}
-            onCommit={(t) => apply('Set out point', (d) => ops.setClipSource(d, clip.id, clip.inTicks, t))}
-          />
-        </div>
+        {isFreeze ? (
+          <div className="two-col">
+            <TimecodeInput
+              label="Frozen frame (source)"
+              value={clip.inTicks}
+              fps={fps}
+              max={Math.max(0, limit - 1)}
+              onCommit={(t) => apply('Choose frame', (d) => ops.setClipSource(d, clip.id, t, t + 1))}
+            />
+            <TimecodeInput
+              label="Hold for"
+              value={dur}
+              fps={fps}
+              min={1}
+              max={ops.MAX_FREEZE_SEC * fps}
+              onCommit={(t) => apply('Freeze length', (d) => ops.trimClipEnd(d, clip.id, clip.startTicks + t))}
+            />
+          </div>
+        ) : (
+          <div className="two-col">
+            <TimecodeInput
+              label="Source in"
+              value={Math.round(clip.inTicks)}
+              fps={fps}
+              max={Math.round(clip.outTicks) - 1}
+              onCommit={(t) => apply('Set in point', (d) => ops.setClipSource(d, clip.id, t, Math.round(clip.outTicks)))}
+            />
+            <TimecodeInput
+              label="Source out"
+              value={Math.round(clip.outTicks)}
+              fps={fps}
+              min={Math.round(clip.inTicks) + 1}
+              max={limit}
+              onCommit={(t) => apply('Set out point', (d) => ops.setClipSource(d, clip.id, Math.round(clip.inTicks), t))}
+            />
+          </div>
+        )}
         <div className="row-actions">
           <button className="btn small" onClick={() => trimSelectionToPlayhead('start')} title="Trim start to playhead (Q)">
             Trim start to playhead
@@ -221,35 +326,157 @@ function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
         </div>
       </Section>
 
-      {isVisual && (
-        <Section title="Crossfade">
+      {!isFreeze && asset.kind !== 'image' && (
+        <Section title="Speed & direction">
+          <SliderField label="Speed" value={clip.speed} min={ops.MIN_SPEED} max={ops.MAX_SPEED} step={0.05} unit="×" onChange={(v) => setClipSpeed(clip.id, v)} />
+          <div className="row-actions" role="group" aria-label="Speed presets">
+            {[0.25, 0.5, 1, 2, 4].map((s) => (
+              <button key={s} className={`btn small${clip.speed === s ? ' on' : ''}`} aria-pressed={clip.speed === s} onClick={() => setClipSpeed(clip.id, s, false)}>
+                {s}×
+              </button>
+            ))}
+          </div>
+          <p className="panel-hint">The clip gets shorter or longer on the timeline; clips after it on this track move with it.</p>
+          {playsSound && clip.speed !== 1 && (
+            <Toggle
+              label="Keep original pitch"
+              checked={clip.keepPitch}
+              onChange={(v) => upd(v ? 'Keep pitch' : 'Pitch follows speed', { keepPitch: v }, 'pitch')}
+              hint={(clip.speed < 0.25 || clip.speed > 4) && 'At this speed the preview plays silently; the export keeps the sound.'}
+            />
+          )}
+          <Toggle label="Play in reverse" checked={clip.reversed} onChange={(v) => setClipReversed(clip.id, v)} />
+          {clip.reversed && <VariantNote assetId={asset.id} kind="reverse" what="reversed copy" />}
+          {asset.kind === 'video' && !clip.audioOnly && (
+            <div className="row-actions">
+              <button className="btn small" onClick={() => freezeAtPlayhead(clip.id)} title="Hold the frame under the playhead for 3 seconds (F)">
+                Freeze frame at playhead
+              </button>
+            </div>
+          )}
+        </Section>
+      )}
+
+      {isVisual && track.kind === 'video' && (
+        <Section title="Transition in">
           {prev ? (
             touching ? (
               <>
-                <Toggle
-                  label={`Crossfade from “${doc.assets.find((a) => a.id === prev.assetId)?.name ?? 'previous clip'}”`}
-                  checked={!!clip.transitionIn}
-                  onChange={(v) => apply(v ? 'Add crossfade' : 'Remove crossfade', (d) => ops.setTransition(d, clip.id, v ? Math.min(Math.round(fps / 2), dur - 1, ops.clipDuration(prev) - 1) : 0))}
-                  hint="The clip overlaps the previous one; the project gets shorter by the crossfade length."
-                />
-                {clip.transitionIn && (
-                  <SliderField
-                    label="Crossfade length"
-                    value={clip.transitionIn.durationTicks / fps}
-                    min={1 / fps}
-                    max={Math.max(1 / fps, Math.min(ops.MAX_TRANSITION_SEC, (Math.min(dur, ops.clipDuration(prev)) - 1) / fps))}
-                    step={1 / fps}
-                    unit="s"
-                    onChange={(v) => apply('Crossfade length', (d) => ops.setTransition(d, clip.id, Math.max(1, Math.round(v * fps))), key('xf'))}
-                  />
+                <div className="field">
+                  <label htmlFor={`tr-${clip.id}`}>From “{doc.assets.find((a) => a.id === prev.assetId)?.name ?? 'previous clip'}”</label>
+                  <select id={`tr-${clip.id}`} value={transition?.kind ?? 'none'} onChange={(e) => setTransitionKind(e.target.value as TransitionKind | 'none')}>
+                    <option value="none">None (cut)</option>
+                    {ops.TRANSITION_KINDS.map((k) => (
+                      <option key={k} value={k}>
+                        {TRANSITION_LABELS[k]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {transition && (
+                  <>
+                    {ops.transitionHasDirection(transition.kind) && (
+                      <Segmented<TransitionDirection>
+                        label="Direction"
+                        value={transition.direction}
+                        options={DIRECTION_OPTIONS}
+                        onChange={(v) => apply('Transition direction', (d) => ops.setTransition(d, clip.id, transition.durationTicks, { direction: v }))}
+                      />
+                    )}
+                    <SliderField
+                      label="Length"
+                      value={transition.durationTicks / fps}
+                      min={(transition.kind === 'dipBlack' || transition.kind === 'dipWhite' ? 2 : 1) / fps}
+                      max={xfMax / fps}
+                      step={1 / fps}
+                      unit="s"
+                      onChange={(v) => apply('Transition length', (d) => ops.setTransition(d, clip.id, Math.max(1, Math.round(v * fps))), key('xf'))}
+                    />
+                    <div className="row-actions">
+                      <button className="btn small" onClick={() => applyTransitionToTrack(clip.id)} title="Use this transition on every cut of this track">
+                        Apply to all cuts on this track
+                      </button>
+                    </div>
+                  </>
                 )}
+                <p className="panel-hint">The clip overlaps the previous one, so the project gets shorter by the transition length.</p>
               </>
             ) : (
-              <p className="panel-hint">There is a gap before this clip. Use “Remove gaps” or move it next to the previous clip to crossfade.</p>
+              <p className="panel-hint">There is a gap before this clip. Use “Remove gaps” or move it next to the previous clip to add a transition.</p>
             )
           ) : (
-            <p className="panel-hint">This is the first clip on its track, so there is nothing to crossfade from.</p>
+            <p className="panel-hint">This is the first clip on its track, so there is nothing to transition from.</p>
           )}
+        </Section>
+      )}
+
+      {track.kind === 'audio' && (
+        <Section title="Crossfade">
+          {prev && touching ? (
+            <>
+              <Toggle
+                label="Crossfade from the previous clip"
+                checked={!!transition}
+                onChange={(v) => apply(v ? 'Add crossfade' : 'Remove crossfade', (d) => ops.setTransition(d, clip.id, v ? Math.min(Math.round(fps / 2), xfMax) : 0, { kind: 'crossfade' }))}
+              />
+              {transition && (
+                <SliderField
+                  label="Crossfade length"
+                  value={transition.durationTicks / fps}
+                  min={1 / fps}
+                  max={xfMax / fps}
+                  step={1 / fps}
+                  unit="s"
+                  onChange={(v) => apply('Crossfade length', (d) => ops.setTransition(d, clip.id, Math.max(1, Math.round(v * fps))), key('xf'))}
+                />
+              )}
+            </>
+          ) : (
+            <p className="panel-hint">Crossfades need a clip right before this one on the same track, with no gap.</p>
+          )}
+        </Section>
+      )}
+
+      {isVisual && (
+        <Section title="Look">
+          <SliderField label="Opacity" value={clip.opacity} min={0} max={1} step={0.01} scale={100} unit="%" onChange={(v) => upd('Opacity', { opacity: v }, 'opacity')} />
+          <SliderField
+            label="Rotation"
+            value={clip.transform.rotation}
+            min={-180}
+            max={180}
+            step={1}
+            unit="°"
+            onChange={(v) => upd('Rotate', { transform: { rotation: v } }, 'rot')}
+          />
+          <div className="row-actions">
+            <button className="btn small" onClick={() => upd('Rotate', { transform: { rotation: clip.transform.rotation - 90 } }, 'rot90')} title="Rotate 90° anticlockwise">
+              ↺ 90°
+            </button>
+            <button className="btn small" onClick={() => upd('Rotate', { transform: { rotation: clip.transform.rotation + 90 } }, 'rot90')} title="Rotate 90° clockwise">
+              ↻ 90°
+            </button>
+          </div>
+          <div className="two-col">
+            <Toggle label="Mirror left–right" checked={clip.transform.flipH} onChange={(v) => upd('Mirror', { transform: { flipH: v } }, 'fliph')} />
+            <Toggle label="Flip upside down" checked={clip.transform.flipV} onChange={(v) => upd('Flip', { transform: { flipV: v } }, 'flipv')} />
+          </div>
+          <div className="two-col">
+            <TimecodeInput
+              label="Picture fade in"
+              value={clip.videoFadeInTicks}
+              fps={fps}
+              max={dur - clip.videoFadeOutTicks}
+              onCommit={(t) => upd('Picture fade in', { videoFadeInTicks: t }, 'vfi')}
+            />
+            <TimecodeInput
+              label="Picture fade out"
+              value={clip.videoFadeOutTicks}
+              fps={fps}
+              max={dur - clip.videoFadeInTicks}
+              onCommit={(t) => upd('Picture fade out', { videoFadeOutTicks: t }, 'vfo')}
+            />
+          </div>
         </Section>
       )}
 
@@ -281,15 +508,89 @@ function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
         </Section>
       )}
 
-      {asset.hasAudio && (
-        <Section title="Audio">
-          <Toggle label="Mute this clip" checked={clip.muted} onChange={(v) => upd(v ? 'Mute clip' : 'Unmute clip', { muted: v }, 'mute')} />
-          {track.muted && <p className="panel-hint">The whole “{track.name}” track is muted.</p>}
-          <SliderField label="Volume" value={clip.volume} min={0} max={1} step={0.01} scale={100} unit="%" disabled={clip.muted} onChange={(v) => upd('Volume', { volume: v }, 'vol')} />
-          <div className="two-col">
-            <TimecodeInput label="Fade in" value={clip.fadeInTicks} fps={fps} max={dur - clip.fadeOutTicks} onCommit={(t) => upd('Fade in', { fadeInTicks: t }, 'fi')} />
-            <TimecodeInput label="Fade out" value={clip.fadeOutTicks} fps={fps} max={dur - clip.fadeInTicks} onCommit={(t) => upd('Fade out', { fadeOutTicks: t }, 'fo')} />
-          </div>
+      {asset.hasAudio && !isFreeze && (
+        <Section title="Sound">
+          {clip.audioOnly && (
+            <div className="row-actions">
+              {sourceVideo ? (
+                <>
+                  <button className="btn small" onClick={() => select({ kind: 'clip', id: sourceVideo.id })}>
+                    Select its video
+                  </button>
+                  <button className="btn small" onClick={() => reattachClipAudio(clip.id)} title="Put this sound back into its video clip (Ctrl+Shift+D)">
+                    Re-attach to video
+                  </button>
+                </>
+              ) : (
+                <p className="panel-hint">Detached from a video clip that has since been deleted; it now plays on its own.</p>
+              )}
+            </div>
+          )}
+          {asset.kind === 'video' && !clip.audioOnly && (
+            <div className="row-actions">
+              {clip.audioDetached ? (
+                <>
+                  {detachedClips[0] && (
+                    <button className="btn small" onClick={() => select({ kind: 'clip', id: detachedClips[0].id })}>
+                      Select its sound
+                    </button>
+                  )}
+                  <button className="btn small" onClick={() => reattachClipAudio(clip.id)} title="Put the sound back into this clip (Ctrl+Shift+D)">
+                    Re-attach sound
+                  </button>
+                </>
+              ) : (
+                <button className="btn small" onClick={() => detachClipAudio(clip.id)} title="Move this clip's sound onto its own audio clip (Ctrl+Shift+D)">
+                  Detach sound
+                </button>
+              )}
+            </div>
+          )}
+          {clip.audioDetached && !clip.audioOnly ? (
+            <p className="panel-hint">This clip plays silent; its sound is on an audio track where you can move, trim and adjust it separately.</p>
+          ) : (
+            playsSound && (
+              <>
+                <Toggle label="Mute this clip" checked={clip.muted} onChange={(v) => upd(v ? 'Mute clip' : 'Unmute clip', { muted: v }, 'mute')} />
+                {track.muted && <p className="panel-hint">The whole “{track.name}” track is muted.</p>}
+                <SliderField
+                  label="Volume"
+                  value={toDb(clip.volume)}
+                  min={-60}
+                  max={12}
+                  step={0.5}
+                  unit="dB"
+                  disabled={clip.muted}
+                  onChange={(v) => upd('Volume', { volume: fromDb(v) }, 'vol')}
+                />
+                <div className="row-actions">
+                  <button className="btn small" onClick={() => void normalizeClipLoudness(clip.id)} title={`Measure this clip's loudness and set the volume so it plays at ${NORMALIZE_TARGET_LUFS} LUFS`}>
+                    Normalize loudness
+                  </button>
+                  <button className="btn small" onClick={() => upd('Reset volume', { volume: 1 }, 'vol0')} disabled={clip.volume === 1}>
+                    0 dB
+                  </button>
+                </div>
+                <Segmented<`${DenoiseLevel}`>
+                  label="Noise reduction"
+                  value={`${clip.denoise}` as `${DenoiseLevel}`}
+                  onChange={(v) => upd('Noise reduction', { denoise: Number(v) as DenoiseLevel }, 'dn')}
+                  options={[
+                    { value: '0', label: 'Off' },
+                    { value: '1', label: 'Light' },
+                    { value: '2', label: 'Medium' },
+                    { value: '3', label: 'Strong' },
+                  ]}
+                />
+                {clip.denoise > 0 && !clip.reversed && <VariantNote assetId={asset.id} kind={`denoise${clip.denoise}` as VariantKind} what="noise-reduced preview" />}
+                {clip.denoise > 0 && clip.reversed && <p className="panel-hint">The preview of a reversed clip plays without noise reduction; the export applies it.</p>}
+                <div className="two-col">
+                  <TimecodeInput label="Fade in" value={clip.fadeInTicks} fps={fps} max={dur - clip.fadeOutTicks} onCommit={(t) => upd('Fade in', { fadeInTicks: t }, 'fi')} />
+                  <TimecodeInput label="Fade out" value={clip.fadeOutTicks} fps={fps} max={dur - clip.fadeInTicks} onCommit={(t) => upd('Fade out', { fadeOutTicks: t }, 'fo')} />
+                </div>
+              </>
+            )
+          )}
         </Section>
       )}
     </div>
@@ -332,6 +633,9 @@ function TextInspector({ doc, t }: { doc: ProjectDoc; t: TextOverlay }) {
         <h2>{t.text.split('\n')[0]}</h2>
       </header>
       <div className="insp-toolbar" role="toolbar" aria-label="Text actions">
+        <button className="icon-btn" onClick={duplicateSelection} aria-label="Duplicate text" title="Duplicate (Ctrl+D)">
+          ⧉
+        </button>
         <button className="icon-btn danger" onClick={() => deleteSelection(false)} aria-label="Delete text" title="Delete (Delete)">
           <IconTrash />
         </button>

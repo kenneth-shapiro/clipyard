@@ -1,9 +1,15 @@
 import { useEffect, type KeyboardEvent as RKeyboardEvent, type PointerEvent as RPointerEvent } from 'react';
 import {
   addTextAtPlayhead,
+  copySelection,
+  cutSelection,
   deleteSelection,
   docOf,
+  duplicateSelection,
+  freezeAtPlayhead,
   importDialog,
+  pasteClipboard,
+  toggleDetachSelection,
   initApp,
   jumpEdit,
   moveSelectionToTrack,
@@ -76,6 +82,21 @@ function onKeyDown(e: KeyboardEvent) {
     } else if (key === 'ArrowLeft' || key === 'ArrowRight') {
       done();
       reorderSelection(key === 'ArrowLeft' ? -1 : 1);
+    } else if (key === 'c' && !e.shiftKey) {
+      done();
+      copySelection();
+    } else if (key === 'x') {
+      done();
+      cutSelection();
+    } else if (key === 'v') {
+      done();
+      pasteClipboard();
+    } else if (key === 'd' && e.shiftKey) {
+      done();
+      toggleDetachSelection();
+    } else if (key === 'd') {
+      done();
+      duplicateSelection();
     }
     return;
   }
@@ -134,6 +155,7 @@ function onKeyDown(e: KeyboardEvent) {
     '.': () => nudgeSelection(e.shiftKey ? 10 : 1),
     '>': () => nudgeSelection(10),
     g: removeGaps,
+    f: () => freezeAtPlayhead(),
     n: () => store.set({ snapping: !store.get().snapping }),
     t: () => addTextAtPlayhead('plain'),
     '+': () => setZoom(store.get().zoom * 1.4),

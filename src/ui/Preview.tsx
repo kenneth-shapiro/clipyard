@@ -24,19 +24,40 @@ export function Preview() {
       const st = status[a.id];
       const offline = !!st?.offline;
       const usable = a.proxyPath && st?.proxy !== 'running' ? a.proxyPath : a.localPath;
+      const v = st?.variants ?? {};
+      const ready = (k: keyof typeof v) => (v[k]?.state === 'ready' && v[k]?.path ? backend.mediaUrl(v[k]!.path!) : null);
+      const denoisedUrls: PreviewSource['denoisedUrls'] = {};
+      for (const level of [1, 2, 3] as const) {
+        const u = ready(`denoise${level}`);
+        if (u) denoisedUrls[level] = u;
+      }
+      const rev = v.reverse;
       m.set(a.id, {
         url: offline ? null : backend.mediaUrl(usable),
+        reversedUrl: offline ? null : ready('reverse'),
+        denoisedUrls: offline ? {} : denoisedUrls,
         offline,
         pending: st?.proxy === 'running' ? `Building preview copy… ${Math.round((st.proxyProgress ?? 0) * 100)}%` : null,
+        reversePending:
+          rev?.state === 'running'
+            ? `Building the reversed copy… ${Math.round(rev.progress * 100)}%`
+            : rev?.state === 'failed'
+              ? `Reversed copy failed: ${rev.error ?? 'unknown error'}`
+              : null,
         width: a.width,
         height: a.height,
         name: a.name,
       });
     }
     return m;
-    // Proxy progress changes shouldn't rebuild media elements; only url/offline/pending state.
+    // Progress changes shouldn't rebuild media elements; only url/offline/pending state (reverse progress is cheap to redraw).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc.assets, Object.entries(status).map(([k, v]) => `${k}:${v.offline}:${v.proxy}`).join('|')]);
+  }, [
+    doc.assets,
+    Object.entries(status)
+      .map(([k, v]) => `${k}:${v.offline}:${v.proxy}:${Object.entries(v.variants ?? {}).map(([n, x]) => `${n}=${x?.state}${n === 'reverse' && x?.state === 'running' ? Math.round(x.progress * 20) : ''}`).join(',')}`)
+      .join('|'),
+  ]);
 
   useEffect(() => {
     const engine = new PreviewEngine(canvasRef.current!, (msg) => toast('error', msg));

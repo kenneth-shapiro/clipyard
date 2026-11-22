@@ -54,6 +54,7 @@ export interface MediaInfo {
   proxyReason: string | null;
   thumbPath: string | null;
   stripPath: string | null;
+  wavePath: string | null;
 }
 
 export type ImportResult = { status: 'ok'; info: MediaInfo } | { status: 'error'; path: string; kind: string; message: string };
@@ -65,8 +66,10 @@ export interface PathCheck {
   projectDir: string | null;
   proxyPath: string | null;
   kind: 'video' | 'audio' | 'image';
+  hasAudio: boolean;
   thumbPath: string | null;
   stripPath: string | null;
+  wavePath: string | null;
 }
 
 export interface PathCheckResult {
@@ -82,6 +85,7 @@ export interface ThumbRequest {
   id: string;
   path: string;
   kind: 'video' | 'audio' | 'image';
+  hasAudio: boolean;
   durationSec: number;
   hash: string;
 }
@@ -90,6 +94,7 @@ export interface ThumbResult {
   id: string;
   thumbPath: string | null;
   stripPath: string | null;
+  wavePath: string | null;
 }
 
 export interface SampleSet {
@@ -133,6 +138,10 @@ export const backend = {
   cancelJob: (jobId: string) => invoke<boolean>('cancel_job', { jobId }),
   checkPaths: (items: PathCheck[]) => invoke<PathCheckResult[]>('check_paths', { items }),
   ensureThumbnails: (items: ThumbRequest[]) => invoke<ThumbResult[]>('ensure_thumbnails', { items }),
+  /** Build (or reuse from the cache) a reversed or noise-reduced copy; resolves with its path. */
+  startVariant: (jobId: string, info: MediaInfo, variant: string) => invoke<string>('start_variant', { jobId, info, variant }),
+  /** Integrated loudness (LUFS) of a stretch of media, or null when it is silent. */
+  measureLoudness: (path: string, startSec: number, durationSec: number) => invoke<number | null>('measure_loudness', { path, startSec, durationSec }),
   saveProject: (path: string, contents: string) => invoke<void>('save_project_file', { path, contents }),
   loadProject: (path: string) => invoke<string>('load_project_file', { path }),
   writeAutosave: (contents: string) => invoke<void>('write_autosave', { contents }),
