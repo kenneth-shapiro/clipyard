@@ -1,0 +1,832 @@
+/**
+ * Pure edit operations on a ProjectDoc. Every operation returns a NEW document (or the same
+ * object when nothing changed) and throws `EditError` with a user-facing message when the edit
+ * is not allowed. The UI never mutates documents directly.
+ */
+import { makeTrack, newId } from './doc';
+import { isTick } from './ticks';
+import {
+  EditError,
+  type Asset,
+  type AssetKind,
+  type CaptionCue,
+  type CaptionStyle,
+  type Clip,
+  type Crop,
+  type ProjectDoc,
+  type TextOverlay,
+  type Ticks,
+  type Track,
+  type TrackKind,
+  type Transform,
+} from './types';
+
+export const DEFAULT_IMAGE_SEC = 3;
+export const DEFAULT_TEXT_SEC = 3;
+export const MAX_TRANSITION_SEC = 2;
+export const MAX_TEXT_LENGTH = 500;
+export const MAX_IMAGE_SEC = 3600;
+
+// ───────────────────────────── basic queries ─────────────────────────────
+
+export const clipDuration = (c: Clip): Ticks => c.outTicks - c.inTicks;
+export const clipEnd = (c: Clip): Ticks => c.startTicks + clipDuration(c);
+
+export function getClip(doc: ProjectDoc, id: string): Clip {
+  const c = doc.clips.find((x) => x.id === id);
+  if (!c) throw new EditError('That clip no longer exists.');
+  return c;
+}
+
+export function getAsset(doc: ProjectDoc, id: string): Asset {
+  const a = doc.assets.find((x) => x.id === id);
+  if (!a) throw new EditError('That media item no longer exists.');
+  return a;
+}
+
+export function getTrack(doc: ProjectDoc, id: string): Track {
+  const t = doc.tracks.find((x) => x.id === id);
+  if (!t) throw new EditError('That track no longer exists.');
+  return t;
+}
+
+export function trackKindFor(kind: AssetKind): TrackKind {
+  return kind === 'audio' ? 'audio' : 'video';
+}
+
+export function sortedTracks(doc: ProjectDoc): Track[] {
+  // Display order: video tracks top-down (highest order first), then audio tracks.
+  const v = doc.tracks.filter((t) => t.kind === 'video').sort((a, b) => b.order - a.order);
+  const a = doc.tracks.filter((t) => t.kind === 'audio').sort((x, y) => x.order - y.order);
+  return [...v, ...a];
+}
+
+export function trackClips(doc: ProjectDoc, trackId: string): Clip[] {
+  return doc.clips
+    .filter((c) => c.trackId === trackId)
+    .sort((a, b) => a.startTicks - b.startTicks || (a.id < b.id ? -1 : 1));
+}
+
+export function computeDuration(doc: ProjectDoc): Ticks {
+  let end = 0;
+  for (const c of doc.clips) end = Math.max(end, clipEnd(c));
+  for (const t of doc.textOverlays) end = Math.max(end, t.endTicks);
+  if (doc.captionStyle.enabled) for (const q of doc.captions) end = Math.max(end, q.endTicks);
+  return end;
+}
+
+/** Sorted, de-duplicated list of every edit point (used for snapping and prev/next navigation). */
+export function editPoints(doc: ProjectDoc, excludeIds: ReadonlySet<string> = new Set()): Ticks[] {
+  const pts = new Set<Ticks>([0]);
+  for (const c of doc.clips) {
+    if (excludeIds.has(c.id)) continue;
+    pts.add(c.startTicks);
+    pts.add(clipEnd(c));
+  }
+  for (const t of doc.textOverlays) {
+    if (excludeIds.has(t.id)) continue;
+    pts.add(t.startTicks);
+    pts.add(t.endTicks);
+  }
+  for (const q of doc.captions) {
+    if (excludeIds.has(q.id)) continue;
+    pts.add(q.startTicks);
+    pts.add(q.endTicks);
+  }
+  return [...pts].sort((a, b) => a - b);
+}
+
+/** Nearest candidate within `threshold` ticks, or null. */
+export function snapTo(t: Ticks, candidates: readonly Ticks[], threshold: number): Ticks | null {
+  let best: Ticks | null = null;
+  let bestDist = Infinity;
+  for (const c of candidates) {
+    const d = Math.abs(c - t);
+    if (d <= threshold && d < bestDist) {
+      best = c;
+      bestDist = d;
+    }
+  }
+  return best;
+}
+
+// ───────────────────────────── layout validation ─────────────────────────────
+
+/** Returns null when the clips (sorted by start) form a legal track, else a reason. */
+export function layoutProblem(clips: Clip[]): string | null {
+  for (let i = 0; i < clips.length; i++) {
+    const c = clips[i];
+    if (!isTick(c.startTicks) || !isTick(c.inTicks) || !isTick(c.outTicks)) return 'Timing must be whole frames.';
+    if (c.outTicks <= c.inTicks) return 'A clip must be at least one frame long.';
+    if (i === 0) {
+      if (c.transitionIn) return 'The first clip on a track cannot have a crossfade.';
+      continue;
+    }
+    const prev = clips[i - 1];
+    const overlap = clipEnd(prev) - c.startTicks;
+    const d = c.transitionIn?.durationTicks ?? 0;
+    if (d > 0) {
+      if (overlap !== d) return 'A crossfade must overlap the previous clip exactly.';
+      if (d >= clipDuration(prev) || d >= clipDuration(c)) return 'A crossfade must be shorter than both clips.';
+      const prevD = prev.transitionIn?.durationTicks ?? 0;
+      if (prevD + d > clipDuration(prev)) return 'Crossfades on the same clip cannot overlap each other.';
+    } else if (overlap > 0) {
+      return 'Clips on the same track cannot overlap.';
+    }
+  }
+  return null;
+}
+
+/** Recompute derived fields and validate every touched track. */
+function finalize(doc: ProjectDoc, touchedTracks: Iterable<string> = []): ProjectDoc {
+  for (const tid of new Set(touchedTracks)) {
+    const p = layoutProblem(trackClips(doc, tid));
+    if (p) throw new EditError(p);
+  }
+  const durationTicks = computeDuration(doc);
+  if (durationTicks === doc.project.durationTicks) return doc;
+  return { ...doc, project: { ...doc.project, durationTicks } };
+}
+
+function replaceClips(doc: ProjectDoc, updated: Clip[]): ProjectDoc {
+  const map = new Map(updated.map((c) => [c.id, c]));
+  return { ...doc, clips: doc.clips.map((c) => map.get(c.id) ?? c) };
+}
+
+/**
+ * Nearest legal start for a clip of `dur` ticks on a track, at or near `desired`, ignoring
+ * `excludeId`. Returns null when the clip fits nowhere (never happens: the track end is open).
+ */
+export function resolveStart(doc: ProjectDoc, trackId: string, dur: Ticks, desired: Ticks, excludeId?: string): Ticks {
+  const others = trackClips(doc, trackId).filter((c) => c.id !== excludeId);
+  const gaps: Array<[Ticks, Ticks]> = [];
+  let cursor = 0;
+  for (const c of others) {
+    if (c.startTicks > cursor) gaps.push([cursor, c.startTicks]);
+    cursor = Math.max(cursor, clipEnd(c));
+  }
+  gaps.push([cursor, Number.MAX_SAFE_INTEGER]);
+  const want = Math.max(0, Math.round(desired));
+  let best = cursor;
+  let bestDist = Infinity;
+  for (const [g0, g1] of gaps) {
+    if (g1 - g0 < dur) continue;
+    const cand = Math.min(Math.max(want, g0), g1 - dur);
+    const dist = Math.abs(cand - want);
+    if (dist < bestDist) {
+      best = cand;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+/** The clip that crossfades out of `clip` (overlaps its tail), if any. */
+function follower(doc: ProjectDoc, clip: Clip): Clip | null {
+  const list = trackClips(doc, clip.trackId);
+  const i = list.findIndex((c) => c.id === clip.id);
+  const next = list[i + 1];
+  return next && next.transitionIn ? next : null;
+}
+
+function neighbors(doc: ProjectDoc, clip: Clip): { prev: Clip | null; next: Clip | null } {
+  const list = trackClips(doc, clip.trackId);
+  const i = list.findIndex((c) => c.id === clip.id);
+  return { prev: list[i - 1] ?? null, next: list[i + 1] ?? null };
+}
+
+/** Remove a clip's attachment to its neighbours: its own crossfade and the follower's crossfade. */
+function detach(doc: ProjectDoc, clipId: string): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  const f = follower(doc, clip);
+  const updates: Clip[] = [];
+  if (f) updates.push({ ...f, transitionIn: null });
+  if (clip.transitionIn) updates.push({ ...clip, transitionIn: null });
+  return updates.length ? replaceClips(doc, updates) : doc;
+}
+
+function clampFades(c: Clip): Clip {
+  const dur = clipDuration(c);
+  let fadeIn = Math.min(c.fadeInTicks, dur);
+  let fadeOut = Math.min(c.fadeOutTicks, dur);
+  if (fadeIn + fadeOut > dur) fadeOut = Math.max(0, dur - fadeIn);
+  if (fadeIn === c.fadeInTicks && fadeOut === c.fadeOutTicks) return c;
+  return { ...c, fadeInTicks: fadeIn, fadeOutTicks: fadeOut };
+}
+
+function sourceLimit(doc: ProjectDoc, clip: Clip): Ticks {
+  const asset = getAsset(doc, clip.assetId);
+  return asset.kind === 'image' ? MAX_IMAGE_SEC * doc.project.fps : asset.durationTicks;
+}
+
+// ───────────────────────────── clips ─────────────────────────────
+
+export interface AddClipOptions {
+  trackId?: string;
+  atTicks?: Ticks;
+}
+
+export function addClip(doc: ProjectDoc, assetId: string, opts: AddClipOptions = {}): { doc: ProjectDoc; clipId: string } {
+  const asset = getAsset(doc, assetId);
+  const kind = trackKindFor(asset.kind);
+  let working = doc;
+  let trackId = opts.trackId;
+  if (trackId) {
+    const t = getTrack(doc, trackId);
+    if (t.kind !== kind) {
+      throw new EditError(kind === 'audio' ? 'Audio goes on an audio track.' : 'Video and images go on a video track.');
+    }
+  } else {
+    const candidates = doc.tracks.filter((t) => t.kind === kind).sort((a, b) => a.order - b.order);
+    if (candidates.length) trackId = candidates[0].id;
+    else {
+      const t = makeTrack(doc.project.id, kind, 0, kind === 'audio' ? 'Music' : 'Main');
+      working = { ...doc, tracks: [...doc.tracks, t] };
+      trackId = t.id;
+    }
+  }
+  const dur = asset.kind === 'image' ? DEFAULT_IMAGE_SEC * doc.project.fps : asset.durationTicks;
+  if (dur < 1) throw new EditError('This media is shorter than one frame at the project frame rate.');
+  const desired = opts.atTicks ?? trackClips(working, trackId).reduce((m, c) => Math.max(m, clipEnd(c)), 0);
+  const start = resolveStart(working, trackId, dur, desired);
+  const clip: Clip = {
+    id: newId('clip'),
+    trackId,
+    assetId,
+    startTicks: start,
+    inTicks: 0,
+    outTicks: dur,
+    transform: { x: 0.5, y: 0.5, scale: 1 },
+    crop: { left: 0, top: 0, right: 0, bottom: 0 },
+    volume: 1,
+    muted: false,
+    fadeInTicks: 0,
+    fadeOutTicks: 0,
+    transitionIn: null,
+  };
+  const next = finalize({ ...working, clips: [...working.clips, clip] }, [trackId]);
+  return { doc: next, clipId: clip.id };
+}
+
+/** Move a clip to a new start (and optionally another track of the same kind). Crossfades attached to it are removed. */
+export function moveClip(doc: ProjectDoc, clipId: string, desiredStart: Ticks, targetTrackId?: string): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  const target = targetTrackId ?? clip.trackId;
+  const asset = getAsset(doc, clip.assetId);
+  const track = getTrack(doc, target);
+  if (track.kind !== trackKindFor(asset.kind)) {
+    throw new EditError(track.kind === 'audio' ? 'Video clips cannot go on an audio track.' : 'Audio clips cannot go on a video track.');
+  }
+  if (target === clip.trackId && Math.max(0, Math.round(desiredStart)) === clip.startTicks) return doc;
+  const base = detach(doc, clipId);
+  const start = resolveStart(base, target, clipDuration(clip), desiredStart, clipId);
+  const moved: Clip = { ...getClip(base, clipId), trackId: target, startTicks: start, transitionIn: null };
+  return finalize(replaceClips(base, [moved]), [clip.trackId, target]);
+}
+
+/** Nudge a clip by whole frames without jumping over neighbours. */
+export function nudgeClip(doc: ProjectDoc, clipId: string, delta: Ticks): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  if (clip.transitionIn || follower(doc, clip)) {
+    throw new EditError('This clip is joined by a crossfade. Remove the crossfade before nudging it.');
+  }
+  const { prev, next } = neighbors(doc, clip);
+  const min = prev ? clipEnd(prev) : 0;
+  const max = next ? next.startTicks - clipDuration(clip) : Number.MAX_SAFE_INTEGER;
+  const start = Math.min(Math.max(clip.startTicks + delta, min), max);
+  if (start === clip.startTicks) return doc;
+  return finalize(replaceClips(doc, [{ ...clip, startTicks: start }]), [clip.trackId]);
+}
+
+/** Move the clip's left edge on the timeline (adjusting the source in-point by the same amount). */
+export function trimClipStart(doc: ProjectDoc, clipId: string, newStart: Ticks): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  if (clip.transitionIn) throw new EditError('This edge is joined by a crossfade. Remove the crossfade to trim it.');
+  const { prev } = neighbors(doc, clip);
+  const minStart = Math.max(prev ? clipEnd(prev) : 0, clip.startTicks - clip.inTicks);
+  const maxStart = clipEnd(clip) - 1;
+  const start = Math.min(Math.max(Math.round(newStart), minStart), maxStart);
+  if (start === clip.startTicks) return doc;
+  const delta = start - clip.startTicks;
+  const updated = clampFades({ ...clip, startTicks: start, inTicks: clip.inTicks + delta });
+  return finalize(replaceClips(doc, [updated]), [clip.trackId]);
+}
+
+/** Move the clip's right edge on the timeline (adjusting the source out-point). */
+export function trimClipEnd(doc: ProjectDoc, clipId: string, newEnd: Ticks): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  if (follower(doc, clip)) throw new EditError('This edge is joined by a crossfade. Remove the crossfade to trim it.');
+  const { next } = neighbors(doc, clip);
+  const limit = sourceLimit(doc, clip);
+  const maxEnd = Math.min(next ? next.startTicks : Number.MAX_SAFE_INTEGER, clip.startTicks + (limit - clip.inTicks));
+  const minEnd = clip.startTicks + 1;
+  const end = Math.min(Math.max(Math.round(newEnd), minEnd), maxEnd);
+  if (end === clipEnd(clip)) return doc;
+  const updated = clampFades({ ...clip, outTicks: clip.inTicks + (end - clip.startTicks) });
+  return finalize(replaceClips(doc, [updated]), [clip.trackId]);
+}
+
+/** End of the last video/image clip or text overlay (what the viewer sees). */
+export function visualEnd(doc: ProjectDoc): Ticks {
+  const videoTracks = new Set(doc.tracks.filter((t) => t.kind === 'video').map((t) => t.id));
+  let end = 0;
+  for (const c of doc.clips) if (videoTracks.has(c.trackId)) end = Math.max(end, clipEnd(c));
+  for (const t of doc.textOverlays) end = Math.max(end, t.endTicks);
+  return end;
+}
+
+/** Trim an (audio) clip so it ends where the picture ends — e.g. a long music bed. */
+export function endWithVideo(doc: ProjectDoc, clipId: string): ProjectDoc {
+  const end = visualEnd(doc);
+  const clip = getClip(doc, clipId);
+  if (end <= clip.startTicks) throw new EditError('This clip starts after the video ends.');
+  if (end >= clipEnd(clip)) throw new EditError('This clip already ends before the video does.');
+  return trimClipEnd(doc, clipId, end);
+}
+
+/** Set exact source in/out points (in source ticks) keeping the timeline start. */
+export function setClipSource(doc: ProjectDoc, clipId: string, inTicks: Ticks, outTicks: Ticks): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  if (!isTick(inTicks) || !isTick(outTicks)) throw new EditError('In and out points must be whole frames.');
+  if (outTicks <= inTicks) throw new EditError('The out point must come after the in point.');
+  const limit = sourceLimit(doc, clip);
+  if (outTicks > limit) throw new EditError('The out point is past the end of the source media.');
+  if (inTicks === clip.inTicks && outTicks === clip.outTicks) return doc;
+  if (outTicks - inTicks !== clipDuration(clip) && follower(doc, clip)) {
+    throw new EditError('The clip end is joined by a crossfade. Remove the crossfade to change its length.');
+  }
+  const updated = clampFades({ ...clip, inTicks, outTicks });
+  try {
+    return finalize(replaceClips(doc, [updated]), [clip.trackId]);
+  } catch (e) {
+    if (e instanceof EditError) throw new EditError('That length would overlap the next clip. Move or trim the next clip first.');
+    throw e;
+  }
+}
+
+export function splitClip(doc: ProjectDoc, clipId: string, at: Ticks): { doc: ProjectDoc; rightId: string } {
+  const clip = getClip(doc, clipId);
+  if (!(at > clip.startTicks && at < clipEnd(clip))) throw new EditError('Move the playhead inside the clip to split it.');
+  if (clip.transitionIn && at < clip.startTicks + clip.transitionIn.durationTicks) {
+    throw new EditError('Cannot split inside a crossfade.');
+  }
+  const f = follower(doc, clip);
+  if (f && f.transitionIn && at > clipEnd(clip) - f.transitionIn.durationTicks) {
+    throw new EditError('Cannot split inside a crossfade.');
+  }
+  const offset = at - clip.startTicks;
+  const left = clampFades({ ...clip, outTicks: clip.inTicks + offset, fadeOutTicks: 0 });
+  const right = clampFades({
+    ...clip,
+    id: newId('clip'),
+    startTicks: at,
+    inTicks: clip.inTicks + offset,
+    transitionIn: null,
+    fadeInTicks: 0,
+  });
+  const next = { ...doc, clips: [...doc.clips.map((c) => (c.id === clip.id ? left : c)), right] };
+  return { doc: finalize(next, [clip.trackId]), rightId: right.id };
+}
+
+/**
+ * Split at `at`. With `clipIds`, splits exactly those clips (errors propagate);
+ * otherwise splits every clip under the playhead that can be split.
+ */
+export function splitAt(doc: ProjectDoc, at: Ticks, clipIds?: readonly string[]): { doc: ProjectDoc; created: string[] } {
+  const created: string[] = [];
+  let working = doc;
+  if (clipIds && clipIds.length) {
+    for (const id of clipIds) {
+      const r = splitClip(working, id, at);
+      working = r.doc;
+      created.push(r.rightId);
+    }
+    return { doc: working, created };
+  }
+  const targets = doc.clips.filter((c) => at > c.startTicks && at < clipEnd(c));
+  if (!targets.length) throw new EditError('There is no clip under the playhead to split.');
+  for (const c of targets) {
+    try {
+      const r = splitClip(working, c.id, at);
+      working = r.doc;
+      created.push(r.rightId);
+    } catch (e) {
+      if (!(e instanceof EditError)) throw e;
+    }
+  }
+  if (!created.length) throw new EditError('The clips under the playhead cannot be split here (inside a crossfade).');
+  return { doc: working, created };
+}
+
+export function deleteClips(doc: ProjectDoc, ids: readonly string[]): ProjectDoc {
+  let working = doc;
+  const tracks = new Set<string>();
+  for (const id of ids) {
+    const clip = working.clips.find((c) => c.id === id);
+    if (!clip) continue;
+    tracks.add(clip.trackId);
+    working = detach(working, id);
+    working = { ...working, clips: working.clips.filter((c) => c.id !== id) };
+  }
+  return working === doc ? doc : finalize(working, tracks);
+}
+
+/** Delete a clip and pull everything after it on the same track left to close the hole it leaves. */
+export function rippleDelete(doc: ProjectDoc, clipId: string): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  const list = trackClips(doc, clip.trackId);
+  const i = list.findIndex((c) => c.id === clipId);
+  const prev = list[i - 1];
+  const after = list.slice(i + 1);
+  const anchor = Math.max(prev ? clipEnd(prev) : 0, clip.startTicks);
+  const nextOverlap = after[0]?.transitionIn?.durationTicks ?? 0;
+  const shift = Math.max(0, clipEnd(clip) - nextOverlap - anchor);
+  const shifted = after.map((c, k) => ({
+    ...c,
+    startTicks: c.startTicks - shift,
+    transitionIn: k === 0 ? null : c.transitionIn,
+  }));
+  const remaining = doc.clips.filter((c) => c.id !== clipId);
+  const map = new Map(shifted.map((c) => [c.id, c]));
+  return finalize({ ...doc, clips: remaining.map((c) => map.get(c.id) ?? c) }, [clip.trackId]);
+}
+
+/** Close every gap on the given tracks (all video/audio tracks when omitted), keeping crossfades. */
+export function removeGaps(doc: ProjectDoc, trackIds?: readonly string[]): ProjectDoc {
+  const ids = trackIds ?? doc.tracks.map((t) => t.id);
+  const updates: Clip[] = [];
+  for (const tid of ids) {
+    let cursor = 0;
+    trackClips(doc, tid).forEach((c, i) => {
+      const d = i > 0 ? c.transitionIn?.durationTicks ?? 0 : 0;
+      const start = Math.max(0, cursor - d);
+      if (start !== c.startTicks || (i === 0 && c.transitionIn)) {
+        updates.push({ ...c, startTicks: start, transitionIn: i === 0 ? null : c.transitionIn });
+      }
+      cursor = start + clipDuration(c);
+    });
+  }
+  if (!updates.length) return doc;
+  return finalize(replaceClips(doc, updates), ids);
+}
+
+/** Shift `fromClip` and every later clip on its track by `delta` ticks. */
+function shiftFrom(doc: ProjectDoc, fromClip: Clip, delta: Ticks): ProjectDoc {
+  if (delta === 0) return doc;
+  const list = trackClips(doc, fromClip.trackId);
+  const i = list.findIndex((c) => c.id === fromClip.id);
+  const moved = list.slice(i).map((c) => ({ ...c, startTicks: c.startTicks + delta }));
+  if (moved.some((c) => c.startTicks < 0)) throw new EditError('That would move clips before the start of the timeline.');
+  return replaceClips(doc, moved);
+}
+
+/**
+ * Add, change or remove (durationTicks = 0) the crossfade into `clipId` from the previous clip on
+ * its track. The clip and everything after it shift so the two clips overlap by exactly the duration.
+ */
+export function setTransition(doc: ProjectDoc, clipId: string, durationTicks: Ticks): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  if (!isTick(durationTicks)) throw new EditError('Crossfade length must be a whole number of frames.');
+  const current = clip.transitionIn?.durationTicks ?? 0;
+  if (durationTicks === current) return doc;
+  const { prev } = neighbors(doc, clip);
+  if (durationTicks > 0) {
+    if (!prev) throw new EditError('A crossfade needs a clip right before this one on the same track.');
+    if (current === 0 && clipEnd(prev) !== clip.startTicks) {
+      throw new EditError('The clips must touch to crossfade. Use “Remove gaps” or move the clip next to the previous one.');
+    }
+    const maxD = MAX_TRANSITION_SEC * doc.project.fps;
+    if (durationTicks > maxD) throw new EditError(`A crossfade can be at most ${MAX_TRANSITION_SEC} seconds.`);
+    const prevD = prev.transitionIn?.durationTicks ?? 0;
+    const f = follower(doc, clip);
+    const followD = f?.transitionIn?.durationTicks ?? 0;
+    if (durationTicks >= clipDuration(prev) || durationTicks >= clipDuration(clip)) {
+      throw new EditError('The crossfade must be shorter than both clips.');
+    }
+    if (durationTicks + prevD > clipDuration(prev) || durationTicks + followD > clipDuration(clip)) {
+      throw new EditError('That crossfade would overlap another crossfade on the same clip.');
+    }
+  }
+  const shifted = shiftFrom(doc, clip, -(durationTicks - current));
+  const updated: Clip = {
+    ...getClip(shifted, clipId),
+    transitionIn: durationTicks > 0 ? { kind: 'crossfade', durationTicks } : null,
+  };
+  return finalize(replaceClips(shifted, [updated]), [clip.trackId]);
+}
+
+/** Swap a clip with its neighbour on the same track (keyboard alternative to dragging). */
+export function reorderClip(doc: ProjectDoc, clipId: string, direction: -1 | 1): ProjectDoc {
+  let working = doc;
+  const clip = getClip(working, clipId);
+  const list0 = trackClips(working, clip.trackId);
+  const idx0 = list0.findIndex((c) => c.id === clipId);
+  const other0 = list0[idx0 + direction];
+  if (!other0) throw new EditError(direction < 0 ? 'This is already the first clip on the track.' : 'This is already the last clip on the track.');
+  // Remove crossfades touching the pair first (shifting later clips back out to keep content intact).
+  for (const id of [clipId, other0.id]) {
+    const c = getClip(working, id);
+    if (c.transitionIn) working = setTransition(working, id, 0);
+  }
+  const list = trackClips(working, clip.trackId);
+  const idx = list.findIndex((c) => c.id === clipId);
+  const firstIdx = Math.min(idx, idx + direction);
+  const a = list[firstIdx];
+  const b = list[firstIdx + 1];
+  const next = list[firstIdx + 2];
+  if (next?.transitionIn) working = setTransition(working, next.id, 0);
+  const a2 = getClip(working, a.id);
+  const b2 = getClip(working, b.id);
+  const gap = b2.startTicks - clipEnd(a2);
+  const newB = { ...b2, startTicks: a2.startTicks };
+  const newA = { ...a2, startTicks: a2.startTicks + clipDuration(b2) + gap };
+  return finalize(replaceClips(working, [newA, newB]), [clip.trackId]);
+}
+
+const HEX = /^#[0-9a-fA-F]{6}$/;
+const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+
+export interface ClipPatch {
+  transform?: Partial<Transform>;
+  crop?: Partial<Crop>;
+  volume?: number;
+  muted?: boolean;
+  fadeInTicks?: Ticks;
+  fadeOutTicks?: Ticks;
+}
+
+export function updateClip(doc: ProjectDoc, clipId: string, patch: ClipPatch): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  const next: Clip = { ...clip };
+  if (patch.transform) {
+    const t = { ...clip.transform, ...patch.transform };
+    if (![t.x, t.y, t.scale].every(finite)) throw new EditError('Position and scale must be numbers.');
+    next.transform = { x: clamp(t.x, -1, 2), y: clamp(t.y, -1, 2), scale: clamp(t.scale, 0.05, 10) };
+  }
+  if (patch.crop) {
+    const c = { ...clip.crop, ...patch.crop };
+    if (![c.left, c.top, c.right, c.bottom].every(finite)) throw new EditError('Crop values must be numbers.');
+    const cr: Crop = {
+      left: clamp(c.left, 0, 0.9),
+      top: clamp(c.top, 0, 0.9),
+      right: clamp(c.right, 0, 0.9),
+      bottom: clamp(c.bottom, 0, 0.9),
+    };
+    if (cr.left + cr.right > 0.9 || cr.top + cr.bottom > 0.9) throw new EditError('Crop leaves too little of the picture (keep at least 10%).');
+    next.crop = cr;
+  }
+  if (patch.volume !== undefined) {
+    if (!finite(patch.volume)) throw new EditError('Volume must be a number.');
+    next.volume = clamp(patch.volume, 0, 1);
+  }
+  if (patch.muted !== undefined) next.muted = !!patch.muted;
+  const dur = clipDuration(clip);
+  if (patch.fadeInTicks !== undefined || patch.fadeOutTicks !== undefined) {
+    const fi = patch.fadeInTicks ?? clip.fadeInTicks;
+    const fo = patch.fadeOutTicks ?? clip.fadeOutTicks;
+    if (!isTick(fi) || !isTick(fo)) throw new EditError('Fades must be whole frames.');
+    if (fi + fo > dur) throw new EditError('Fade in and fade out together cannot be longer than the clip.');
+    next.fadeInTicks = fi;
+    next.fadeOutTicks = fo;
+  }
+  return finalize(replaceClips(doc, [next]));
+}
+
+/** Scale so the cropped source covers the whole canvas ("fill") or fits inside it ("fit"). */
+export function fitClip(doc: ProjectDoc, clipId: string, mode: 'fit' | 'fill'): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  const asset = getAsset(doc, clip.assetId);
+  const cw = asset.width * (1 - clip.crop.left - clip.crop.right);
+  const ch = asset.height * (1 - clip.crop.top - clip.crop.bottom);
+  const { width: W, height: H } = doc.project;
+  let scale = 1;
+  if (mode === 'fill' && cw > 0 && ch > 0) {
+    const contain = Math.min(W / cw, H / ch);
+    const cover = Math.max(W / cw, H / ch);
+    scale = cover / contain;
+  }
+  return updateClip(doc, clipId, { transform: { x: 0.5, y: 0.5, scale } });
+}
+
+// ───────────────────────────── tracks ─────────────────────────────
+
+export function setTrackMuted(doc: ProjectDoc, trackId: string, muted: boolean): ProjectDoc {
+  const t = getTrack(doc, trackId);
+  if (t.muted === muted) return doc;
+  return { ...doc, tracks: doc.tracks.map((x) => (x.id === trackId ? { ...x, muted } : x)) };
+}
+
+export function addTrack(doc: ProjectDoc, kind: TrackKind): { doc: ProjectDoc; trackId: string } {
+  const same = doc.tracks.filter((t) => t.kind === kind);
+  if (same.length >= 6) throw new EditError(`A project can have at most 6 ${kind} tracks.`);
+  const order = same.reduce((m, t) => Math.max(m, t.order), -1) + 1;
+  const name = kind === 'video' ? `Video ${same.length + 1}` : `Audio ${same.length + 1}`;
+  const t = makeTrack(doc.project.id, kind, order, name);
+  return { doc: { ...doc, tracks: [...doc.tracks, t] }, trackId: t.id };
+}
+
+export function removeTrack(doc: ProjectDoc, trackId: string): ProjectDoc {
+  const t = getTrack(doc, trackId);
+  if (doc.clips.some((c) => c.trackId === trackId)) throw new EditError('Remove the clips on this track first.');
+  if (doc.tracks.filter((x) => x.kind === t.kind).length <= 1) throw new EditError(`A project needs at least one ${t.kind} track.`);
+  return { ...doc, tracks: doc.tracks.filter((x) => x.id !== trackId) };
+}
+
+// ───────────────────────────── assets ─────────────────────────────
+
+/** Add imported assets. Files already in the project (same path) are skipped; returns ids in input order. */
+export function addAssets(doc: ProjectDoc, assets: Asset[]): { doc: ProjectDoc; ids: string[] } {
+  const ids: string[] = [];
+  const added: Asset[] = [];
+  for (const a of assets) {
+    const existing = [...doc.assets, ...added].find((x) => x.localPath.toLowerCase() === a.localPath.toLowerCase());
+    if (existing) {
+      ids.push(existing.id);
+      continue;
+    }
+    added.push(a);
+    ids.push(a.id);
+  }
+  if (!added.length) return { doc, ids };
+  return { doc: { ...doc, assets: [...doc.assets, ...added] }, ids };
+}
+
+export function assetUsage(doc: ProjectDoc, assetId: string): number {
+  return doc.clips.filter((c) => c.assetId === assetId).length;
+}
+
+/** Remove an asset and every clip that uses it. */
+export function removeAsset(doc: ProjectDoc, assetId: string): ProjectDoc {
+  getAsset(doc, assetId);
+  const clipIds = doc.clips.filter((c) => c.assetId === assetId).map((c) => c.id);
+  const without = deleteClips(doc, clipIds);
+  return finalize({ ...without, assets: without.assets.filter((a) => a.id !== assetId) });
+}
+
+/** Point an asset at a new file. The new media must be long enough for every clip that uses it. */
+export function relinkAsset(doc: ProjectDoc, assetId: string, info: Omit<Asset, 'id' | 'name'> & { name?: string }): ProjectDoc {
+  const asset = getAsset(doc, assetId);
+  if (trackKindFor(info.kind) !== trackKindFor(asset.kind)) {
+    throw new EditError(`The replacement must be ${asset.kind === 'audio' ? 'an audio' : 'a video or image'} file.`);
+  }
+  const fps = doc.project.fps;
+  const needed = doc.clips.filter((c) => c.assetId === assetId).reduce((m, c) => Math.max(m, c.outTicks), 0);
+  if (info.kind !== 'image' && info.durationTicks < needed) {
+    throw new EditError(`The replacement is too short: the clips need at least ${(needed / fps).toFixed(2)}s of media.`);
+  }
+  const updated: Asset = { ...asset, ...info, id: asset.id, name: info.name ?? asset.name };
+  return finalize({ ...doc, assets: doc.assets.map((a) => (a.id === assetId ? updated : a)) });
+}
+
+/** Patch runtime-derived asset fields (proxy/thumbnail paths). Not an edit; callers apply it to all history states. */
+export function patchAsset(doc: ProjectDoc, assetId: string, patch: Partial<Pick<Asset, 'proxyPath' | 'thumbPath' | 'stripPath'>>): ProjectDoc {
+  if (!doc.assets.some((a) => a.id === assetId)) return doc;
+  return { ...doc, assets: doc.assets.map((a) => (a.id === assetId ? { ...a, ...patch } : a)) };
+}
+
+// ───────────────────────────── text overlays ─────────────────────────────
+
+export function addText(doc: ProjectDoc, startTicks: Ticks, text = 'Your text here'): { doc: ProjectDoc; id: string } {
+  const fps = doc.project.fps;
+  const t: TextOverlay = {
+    id: newId('txt'),
+    text,
+    startTicks: Math.max(0, Math.round(startTicks)),
+    endTicks: Math.max(0, Math.round(startTicks)) + DEFAULT_TEXT_SEC * fps,
+    x: 0.5,
+    y: 0.22,
+    fontSize: Math.round(Math.min(doc.project.width, doc.project.height) * 0.075),
+    color: '#ffffff',
+    bold: true,
+    align: 'center',
+    boxColor: null,
+    boxOpacity: 0.6,
+  };
+  return { doc: finalize({ ...doc, textOverlays: [...doc.textOverlays, t] }), id: t.id };
+}
+
+export type TextPatch = Partial<Omit<TextOverlay, 'id'>>;
+
+export function validateTiming(start: unknown, end: unknown): void {
+  if (!isTick(start) || !isTick(end)) throw new EditError('Times must be whole frames.');
+  if (end <= start) throw new EditError('The end time must come after the start time.');
+}
+
+export function updateText(doc: ProjectDoc, id: string, patch: TextPatch): ProjectDoc {
+  const t = doc.textOverlays.find((x) => x.id === id);
+  if (!t) throw new EditError('That text no longer exists.');
+  const n: TextOverlay = { ...t, ...patch };
+  if (typeof n.text !== 'string' || !n.text.trim()) throw new EditError('Text cannot be empty.');
+  if (n.text.length > MAX_TEXT_LENGTH) throw new EditError(`Text can be at most ${MAX_TEXT_LENGTH} characters.`);
+  validateTiming(n.startTicks, n.endTicks);
+  if (!finite(n.x) || !finite(n.y) || !finite(n.fontSize)) throw new EditError('Position and size must be numbers.');
+  n.x = clamp(n.x, -0.5, 1.5);
+  n.y = clamp(n.y, -0.5, 1.5);
+  n.fontSize = clamp(Math.round(n.fontSize), 8, 400);
+  if (!HEX.test(n.color)) throw new EditError('Colour must look like #RRGGBB.');
+  if (n.boxColor !== null && !HEX.test(n.boxColor)) throw new EditError('Box colour must look like #RRGGBB.');
+  if (!finite(n.boxOpacity)) throw new EditError('Box opacity must be a number.');
+  n.boxOpacity = clamp(n.boxOpacity, 0, 1);
+  if (!['left', 'center', 'right'].includes(n.align)) throw new EditError('Unknown alignment.');
+  return finalize({ ...doc, textOverlays: doc.textOverlays.map((x) => (x.id === id ? n : x)) });
+}
+
+export function deleteText(doc: ProjectDoc, id: string): ProjectDoc {
+  return finalize({ ...doc, textOverlays: doc.textOverlays.filter((x) => x.id !== id) });
+}
+
+// ───────────────────────────── captions ─────────────────────────────
+
+export const MAX_CAPTIONS = 5000;
+
+export function importCaptions(doc: ProjectDoc, cues: Array<Omit<CaptionCue, 'id'>>, mode: 'replace' | 'append'): ProjectDoc {
+  const fresh = cues.map((c) => ({ ...c, id: newId('cue') }));
+  for (const c of fresh) validateTiming(c.startTicks, c.endTicks);
+  const all = mode === 'replace' ? fresh : [...doc.captions, ...fresh];
+  if (all.length > MAX_CAPTIONS) throw new EditError(`A project can have at most ${MAX_CAPTIONS} captions.`);
+  all.sort((a, b) => a.startTicks - b.startTicks);
+  return finalize({ ...doc, captions: all });
+}
+
+export function addCue(doc: ProjectDoc, startTicks: Ticks): { doc: ProjectDoc; id: string } {
+  const cue: CaptionCue = { id: newId('cue'), startTicks, endTicks: startTicks + 2 * doc.project.fps, text: 'New caption' };
+  const captions = [...doc.captions, cue].sort((a, b) => a.startTicks - b.startTicks);
+  if (captions.length > MAX_CAPTIONS) throw new EditError(`A project can have at most ${MAX_CAPTIONS} captions.`);
+  return { doc: finalize({ ...doc, captions }), id: cue.id };
+}
+
+export function updateCue(doc: ProjectDoc, id: string, patch: Partial<Omit<CaptionCue, 'id'>>): ProjectDoc {
+  const c = doc.captions.find((x) => x.id === id);
+  if (!c) throw new EditError('That caption no longer exists.');
+  const n = { ...c, ...patch };
+  validateTiming(n.startTicks, n.endTicks);
+  if (typeof n.text !== 'string' || !n.text.trim()) throw new EditError('Caption text cannot be empty.');
+  if (n.text.length > MAX_TEXT_LENGTH) throw new EditError(`Captions can be at most ${MAX_TEXT_LENGTH} characters.`);
+  const captions = doc.captions.map((x) => (x.id === id ? n : x)).sort((a, b) => a.startTicks - b.startTicks);
+  return finalize({ ...doc, captions });
+}
+
+export function deleteCues(doc: ProjectDoc, ids: readonly string[]): ProjectDoc {
+  const set = new Set(ids);
+  return finalize({ ...doc, captions: doc.captions.filter((x) => !set.has(x.id)) });
+}
+
+export function setCaptionStyle(doc: ProjectDoc, patch: Partial<CaptionStyle>): ProjectDoc {
+  const s = { ...doc.captionStyle, ...patch };
+  if (!finite(s.fontSize) || !finite(s.boxOpacity) || !finite(s.bottomMargin)) throw new EditError('Caption style values must be numbers.');
+  s.fontSize = clamp(Math.round(s.fontSize), 8, 300);
+  s.boxOpacity = clamp(s.boxOpacity, 0, 1);
+  s.bottomMargin = clamp(s.bottomMargin, 0, 0.9);
+  if (!HEX.test(s.color)) throw new EditError('Colour must look like #RRGGBB.');
+  if (s.boxColor !== null && !HEX.test(s.boxColor)) throw new EditError('Box colour must look like #RRGGBB.');
+  return finalize({ ...doc, captionStyle: s });
+}
+
+// ─────────────── generic move/trim for text overlays and captions ───────────────
+
+type TimedKind = 'text' | 'caption';
+
+function timedList(doc: ProjectDoc, kind: TimedKind): Array<TextOverlay | CaptionCue> {
+  return kind === 'text' ? doc.textOverlays : doc.captions;
+}
+
+export function moveTimed(doc: ProjectDoc, kind: TimedKind, id: string, newStart: Ticks): ProjectDoc {
+  const item = timedList(doc, kind).find((x) => x.id === id);
+  if (!item) throw new EditError('That item no longer exists.');
+  const start = Math.max(0, Math.round(newStart));
+  if (start === item.startTicks) return doc;
+  const len = item.endTicks - item.startTicks;
+  return kind === 'text'
+    ? updateText(doc, id, { startTicks: start, endTicks: start + len })
+    : updateCue(doc, id, { startTicks: start, endTicks: start + len });
+}
+
+export function trimTimed(doc: ProjectDoc, kind: TimedKind, id: string, edge: 'start' | 'end', t: Ticks): ProjectDoc {
+  const item = timedList(doc, kind).find((x) => x.id === id);
+  if (!item) throw new EditError('That item no longer exists.');
+  const v = Math.max(0, Math.round(t));
+  const start = edge === 'start' ? Math.min(v, item.endTicks - 1) : item.startTicks;
+  const end = edge === 'end' ? Math.max(v, item.startTicks + 1) : item.endTicks;
+  if (start === item.startTicks && end === item.endTicks) return doc;
+  return kind === 'text' ? updateText(doc, id, { startTicks: start, endTicks: end }) : updateCue(doc, id, { startTicks: start, endTicks: end });
+}
+
+// ───────────────────────────── project ─────────────────────────────
+
+export function setProjectName(doc: ProjectDoc, name: string): ProjectDoc {
+  const n = name.trim();
+  if (!n) throw new EditError('The project needs a name.');
+  if (n.length > 120) throw new EditError('Project names can be at most 120 characters.');
+  return n === doc.project.name ? doc : { ...doc, project: { ...doc.project, name: n } };
+}
+
+export function setBackground(doc: ProjectDoc, color: string): ProjectDoc {
+  if (!HEX.test(color)) throw new EditError('Colour must look like #RRGGBB.');
+  return color === doc.project.background ? doc : { ...doc, project: { ...doc.project, background: color.toLowerCase() } };
+}
+
+export function setCanvas(doc: ProjectDoc, aspect: ProjectDoc['project']['aspect'], width: number, height: number): ProjectDoc {
+  if (aspect === doc.project.aspect && width === doc.project.width && height === doc.project.height) return doc;
+  return { ...doc, project: { ...doc.project, aspect, width, height } };
+}

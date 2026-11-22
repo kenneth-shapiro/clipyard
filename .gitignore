@@ -1,0 +1,8 @@
+node_modules/
+dist/
+target/
+src-tauri/gen/
+*.clipyard-partial.mp4
+.DS_Store
+app/
+exports/

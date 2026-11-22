@@ -1,0 +1,34 @@
+// Hide the console window in release builds on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(commands::AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            commands::ffmpeg_status,
+            commands::set_ffmpeg_path,
+            commands::import_media,
+            commands::start_proxy,
+            commands::cancel_job,
+            commands::check_paths,
+            commands::ensure_thumbnails,
+            commands::save_project_file,
+            commands::load_project_file,
+            commands::write_autosave,
+            commands::read_autosave,
+            commands::clear_autosave,
+            commands::read_text_file,
+            commands::write_text_file,
+            commands::start_render,
+            commands::create_samples,
+            commands::open_output,
+            commands::reveal_output,
+            commands::app_info,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Clipyard");
+}

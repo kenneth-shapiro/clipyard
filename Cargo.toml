@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/clipyard-core", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.dev]
+# Keep debug builds snappy while still optimising dependencies (FFmpeg does the heavy lifting).
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2

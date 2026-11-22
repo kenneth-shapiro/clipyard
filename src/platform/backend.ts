@@ -1,0 +1,209 @@
+/** Typed bridge to the Rust orchestration layer (Tauri commands, events and native dialogs). */
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { ask, message, open, save } from '@tauri-apps/plugin-dialog';
+import type { RenderPlan } from '../model/renderPlan';
+import type { ExportVerification } from '../model/types';
+
+export interface BackendError {
+  kind: string;
+  message: string;
+}
+
+export function isBackendError(e: unknown): e is BackendError {
+  return !!e && typeof e === 'object' && 'kind' in e && 'message' in e;
+}
+
+export function errorMessage(e: unknown): string {
+  if (isBackendError(e)) return e.message;
+  if (e instanceof Error) return e.message;
+  if (typeof e === 'string') return e;
+  return 'Something went wrong.';
+}
+
+export function errorKind(e: unknown): string {
+  return isBackendError(e) ? e.kind : 'unknown';
+}
+
+export interface FfmpegTools {
+  ffmpeg: string;
+  ffprobe: string;
+  version: string;
+  major: number;
+  videoEncoder: string;
+  hasLibx264: boolean;
+}
+
+export interface MediaInfo {
+  path: string;
+  name: string;
+  kind: 'video' | 'audio' | 'image';
+  durationSec: number;
+  width: number;
+  height: number;
+  codec: string;
+  audioCodec: string | null;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  sourceFps: number | null;
+  sizeBytes: number;
+  hash: string;
+  needsProxy: boolean;
+  proxyReason: string | null;
+  thumbPath: string | null;
+  stripPath: string | null;
+}
+
+export type ImportResult = { status: 'ok'; info: MediaInfo } | { status: 'error'; path: string; kind: string; message: string };
+
+export interface PathCheck {
+  id: string;
+  localPath: string;
+  relativePath: string | null;
+  projectDir: string | null;
+  proxyPath: string | null;
+  kind: 'video' | 'audio' | 'image';
+  thumbPath: string | null;
+  stripPath: string | null;
+}
+
+export interface PathCheckResult {
+  id: string;
+  status: 'ok' | 'moved' | 'missing';
+  resolvedPath: string | null;
+  proxyOk: boolean;
+  /** False when the cached poster/filmstrip/waveform is gone and should be rebuilt. */
+  thumbsOk: boolean;
+}
+
+export interface ThumbRequest {
+  id: string;
+  path: string;
+  kind: 'video' | 'audio' | 'image';
+  durationSec: number;
+  hash: string;
+}
+
+export interface ThumbResult {
+  id: string;
+  thumbPath: string | null;
+  stripPath: string | null;
+}
+
+export interface SampleSet {
+  dir: string;
+  media: string[];
+  captions: string;
+}
+
+export interface RenderOutcome {
+  outputPath: string;
+  encoder: string;
+  elapsedSec: number;
+  verification: ExportVerification;
+  /** Non-fatal problems FFmpeg reported (e.g. damaged frames in a source). */
+  warnings: string[];
+}
+
+export interface AppInfo {
+  version: string;
+  cacheDir: string;
+  dataDir: string;
+  /** True only in debug builds and test builds (`npm run app:build:test`). */
+  testHooks: boolean;
+}
+
+export const VIDEO_EXT = ['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi', 'mts', 'm2ts'];
+export const AUDIO_EXT = ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus'];
+export const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'bmp'];
+export const MEDIA_EXT = [...VIDEO_EXT, ...AUDIO_EXT, ...IMAGE_EXT];
+
+export const isDesktop = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+const asList = (r: string | string[] | null): string[] => (r === null ? [] : Array.isArray(r) ? r : [r]);
+
+export const backend = {
+  appInfo: () => invoke<AppInfo>('app_info'),
+  ffmpegStatus: (refresh = false) => invoke<FfmpegTools>('ffmpeg_status', { refresh }),
+  setFfmpegPath: (path: string) => invoke<FfmpegTools>('set_ffmpeg_path', { path }),
+  importMedia: (paths: string[]) => invoke<ImportResult[]>('import_media', { paths }),
+  startProxy: (jobId: string, info: MediaInfo) => invoke<string>('start_proxy', { jobId, info }),
+  cancelJob: (jobId: string) => invoke<boolean>('cancel_job', { jobId }),
+  checkPaths: (items: PathCheck[]) => invoke<PathCheckResult[]>('check_paths', { items }),
+  ensureThumbnails: (items: ThumbRequest[]) => invoke<ThumbResult[]>('ensure_thumbnails', { items }),
+  saveProject: (path: string, contents: string) => invoke<void>('save_project_file', { path, contents }),
+  loadProject: (path: string) => invoke<string>('load_project_file', { path }),
+  writeAutosave: (contents: string) => invoke<void>('write_autosave', { contents }),
+  readAutosave: () => invoke<string | null>('read_autosave'),
+  clearAutosave: () => invoke<void>('clear_autosave'),
+  readText: (path: string, maxBytes: number) => invoke<string>('read_text_file', { path, maxBytes }),
+  writeText: (path: string, contents: string) => invoke<void>('write_text_file', { path, contents }),
+  startRender: (jobId: string, plan: RenderPlan) => invoke<RenderOutcome>('start_render', { jobId, plan }),
+  createSamples: () => invoke<SampleSet>('create_samples'),
+  openOutput: (path: string) => invoke<void>('open_output', { path }),
+  revealOutput: (path: string) => invoke<void>('reveal_output', { path }),
+
+  onRenderProgress: (cb: (p: { jobId: string; progress: number }) => void): Promise<UnlistenFn> =>
+    listen<{ jobId: string; progress: number }>('render-progress', (e) => cb(e.payload)),
+  onProxyProgress: (cb: (p: { jobId: string; progress: number }) => void): Promise<UnlistenFn> =>
+    listen<{ jobId: string; progress: number }>('proxy-progress', (e) => cb(e.payload)),
+
+  mediaUrl: (path: string) => convertFileSrc(path),
+
+  async pickMedia(): Promise<string[]> {
+    return asList(
+      await open({
+        multiple: true,
+        title: 'Import media',
+        filters: [
+          { name: 'Video, audio and images', extensions: MEDIA_EXT },
+          { name: 'Video', extensions: VIDEO_EXT },
+          { name: 'Audio', extensions: AUDIO_EXT },
+          { name: 'Images', extensions: IMAGE_EXT },
+        ],
+      }),
+    );
+  },
+  async pickRelink(name: string): Promise<string | null> {
+    return asList(await open({ multiple: false, title: `Find “${name}”`, filters: [{ name: 'Media', extensions: MEDIA_EXT }] }))[0] ?? null;
+  },
+  async pickProjectToOpen(): Promise<string | null> {
+    return asList(await open({ multiple: false, title: 'Open project', filters: [{ name: 'Clipyard project', extensions: ['clipyard'] }] }))[0] ?? null;
+  },
+  pickProjectSavePath: (defaultName: string) =>
+    save({ title: 'Save project', defaultPath: `${defaultName}.clipyard`, filters: [{ name: 'Clipyard project', extensions: ['clipyard'] }] }),
+  pickExportPath: (defaultName: string) =>
+    save({ title: 'Export video', defaultPath: `${defaultName}.mp4`, filters: [{ name: 'MP4 video (H.264 + AAC)', extensions: ['mp4'] }] }),
+  async pickSrt(): Promise<string | null> {
+    return asList(await open({ multiple: false, title: 'Import captions', filters: [{ name: 'SubRip captions', extensions: ['srt'] }] }))[0] ?? null;
+  },
+  pickSrtSave: (defaultName: string) => save({ title: 'Export captions', defaultPath: `${defaultName}.srt`, filters: [{ name: 'SubRip captions', extensions: ['srt'] }] }),
+  async pickFfmpeg(): Promise<string | null> {
+    return asList(await open({ multiple: false, title: 'Locate ffmpeg.exe', filters: [{ name: 'FFmpeg', extensions: ['exe'] }] }))[0] ?? null;
+  },
+  confirm: (text: string, opts: { title?: string; okLabel?: string; cancelLabel?: string; kind?: 'info' | 'warning' | 'error' } = {}) =>
+    ask(text, { title: opts.title ?? 'Clipyard', okLabel: opts.okLabel, cancelLabel: opts.cancelLabel, kind: opts.kind ?? 'warning' }),
+  alert: (text: string, title = 'Clipyard') => message(text, { title, kind: 'error' }),
+
+  onFileDrop(cb: (paths: string[]) => void, onHover: (over: boolean) => void): Promise<UnlistenFn> {
+    return getCurrentWebview().onDragDropEvent((e) => {
+      const p = e.payload;
+      if (p.type === 'enter' || p.type === 'over') onHover(true);
+      else if (p.type === 'leave') onHover(false);
+      else if (p.type === 'drop') {
+        onHover(false);
+        cb(p.paths);
+      }
+    });
+  },
+  onCloseRequested(handler: () => Promise<boolean>): Promise<UnlistenFn> {
+    const win = getCurrentWindow();
+    return win.onCloseRequested(async (event) => {
+      event.preventDefault();
+      if (await handler()) await win.destroy();
+    });
+  },
+  setTitle: (title: string) => getCurrentWindow().setTitle(title),
+};

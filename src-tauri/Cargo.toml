@@ -1,0 +1,21 @@
+[package]
+name = "clipyard"
+description = "Clipyard — desktop short-form video editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Test build only (`npm run app:build:test`): exposes the automation hooks and full-disk switches.
+test-hooks = ["clipyard-core/test-hooks"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clipyard-core = { path = "../crates/clipyard-core" }

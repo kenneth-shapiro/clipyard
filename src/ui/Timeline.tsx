@@ -1,0 +1,634 @@
+import { memo, useEffect, useRef, useState, type PointerEvent as RPointerEvent, type ReactNode, type WheelEvent as RWheelEvent } from 'react';
+import * as ops from '../model/ops';
+import { formatTimecode } from '../model/ticks';
+import type { Asset, CaptionCue, Clip, ProjectDoc, TextOverlay, Track } from '../model/types';
+import { backend } from '../platform/backend';
+import {
+  apply,
+  deleteSelection,
+  docOf,
+  playhead as currentPlayhead,
+  playheadStore,
+  removeGaps,
+  seek,
+  select,
+  setZoom,
+  splitAtPlayhead,
+  store,
+  useEditor,
+  usePlayhead,
+  type Selection,
+} from '../state/store';
+import { IconFit, IconGap, IconMagnet, IconMute, IconRipple, IconSplit, IconTrash, IconVolume, IconZoomIn, IconZoomOut } from './icons';
+
+const HEADER_W = 132;
+const RULER_H = 28;
+const SNAP_PX = 8;
+
+type DragState =
+  | { kind: 'clip-move'; id: string; start: number; trackId: string; snap: number | null }
+  | { kind: 'clip-trim'; id: string; edge: 'start' | 'end'; value: number; snap: number | null }
+  | { kind: 'timed-move'; item: 'text' | 'caption'; id: string; start: number; snap: number | null }
+  | { kind: 'timed-trim'; item: 'text' | 'caption'; id: string; edge: 'start' | 'end'; value: number; snap: number | null };
+
+interface Lane {
+  key: string;
+  label: string;
+  kind: 'text' | 'caption' | 'video' | 'audio';
+  track?: Track;
+  height: number;
+}
+
+function rulerStep(pxPerSec: number, fps: number): { major: number; minor: number } {
+  // Candidate steps in frames.
+  const cands = [1, 2, 5, 10, fps / 2, fps, 2 * fps, 5 * fps, 10 * fps, 15 * fps, 30 * fps, 60 * fps, 120 * fps, 300 * fps];
+  const pxPerFrame = pxPerSec / fps;
+  const major = cands.find((c) => c * pxPerFrame >= 80) ?? cands[cands.length - 1];
+  const minor = cands.filter((c) => c < major).reverse().find((c) => c * pxPerFrame >= 12) ?? major;
+  return { major: Math.round(major), minor: Math.round(minor) };
+}
+
+export function Timeline() {
+  const doc = useEditor(docOf)!;
+  const zoom = useEditor((s) => s.zoom);
+  const snapping = useEditor((s) => s.snapping);
+  const selection = useEditor((s) => s.selection);
+  const status = useEditor((s) => s.assetStatus);
+  const binDrag = useEditor((s) => s.binDrag);
+  const playing = useEditor((s) => s.playing);
+  const fps = doc.project.fps;
+  const pxPerTick = zoom / fps;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [drag, setDrag] = useState<DragState | null>(null);
+  const [viewW, setViewW] = useState(800);
+
+  const lanes: Lane[] = [
+    { key: 'text', label: 'Text', kind: 'text', height: 30 },
+    { key: 'captions', label: 'Captions', kind: 'caption', height: 28 },
+    ...ops.sortedTracks(doc).map((t) => ({ key: t.id, label: t.name, kind: t.kind, track: t, height: t.kind === 'video' ? 54 : 42 })),
+  ];
+
+  const contentTicks = Math.max(doc.project.durationTicks + 10 * fps, Math.ceil((viewW / pxPerTick) * 1.2));
+  const contentW = contentTicks * pxPerTick;
+
+  useEffect(() => {
+    const el = scrollRef.current!;
+    const ro = new ResizeObserver(() => setViewW(el.clientWidth - HEADER_W));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Keep the playhead in view while playing.
+  useEffect(() => {
+    if (!playing) return;
+    return playheadStore.subscribe(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const x = playheadStore.get().frame * pxPerTick;
+      if (x < el.scrollLeft || x > el.scrollLeft + el.clientWidth - HEADER_W - 40) el.scrollLeft = Math.max(0, x - 60);
+    });
+  }, [playing, pxPerTick]);
+
+  const snapCandidates = (exclude: string) => [...ops.editPoints(doc, new Set([exclude])), currentPlayhead(), doc.project.durationTicks];
+  const snapValue = (t: number, exclude: string): { value: number; snap: number | null } => {
+    if (!snapping) return { value: Math.round(t), snap: null };
+    const s = ops.snapTo(t, snapCandidates(exclude), SNAP_PX / pxPerTick);
+    return s === null ? { value: Math.round(t), snap: null } : { value: s, snap: s };
+  };
+
+  const xToTicks = (clientX: number) => {
+    const el = scrollRef.current!;
+    const r = el.getBoundingClientRect();
+    return Math.max(0, (clientX - r.left - HEADER_W + el.scrollLeft) / pxPerTick);
+  };
+
+  const scrubFrom = (e: RPointerEvent) => {
+    if (e.button !== 0) return;
+    const move = (ev: { clientX: number }) => seek(xToTicks(ev.clientX));
+    move(e);
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+
+  /** Shared pointer-drag driver: calls onMove with tick delta + hovered lane, commits on release. */
+  const beginDrag = (e: RPointerEvent, onMove: (dt: number, laneKey: string | null) => void, onEnd: () => void) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const sx = e.clientX;
+    let moved = false;
+    const move = (ev: PointerEvent) => {
+      if (!moved && Math.abs(ev.clientX - sx) < 3) return;
+      moved = true;
+      const laneEl = (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null)?.closest('[data-lane]') as HTMLElement | null;
+      onMove((ev.clientX - sx) / pxPerTick, laneEl?.dataset.lane ?? null);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      if (moved) onEnd();
+      else setDrag(null);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+
+  const startClipMove = (e: RPointerEvent, clip: Clip) => {
+    if (e.button !== 0) return;
+    select({ kind: 'clip', id: clip.id });
+    const dur = ops.clipDuration(clip);
+    const trackKind = doc.tracks.find((t) => t.id === clip.trackId)!.kind;
+    let state: DragState = { kind: 'clip-move', id: clip.id, start: clip.startTicks, trackId: clip.trackId, snap: null };
+    beginDrag(
+      e,
+      (dt, laneKey) => {
+        const raw = Math.max(0, clip.startTicks + dt);
+        // Snap either edge of the clip.
+        const a = snapValue(raw, clip.id);
+        const b = snapValue(raw + dur, clip.id);
+        let start = a.value;
+        let snap = a.snap;
+        if (b.snap !== null && (a.snap === null || Math.abs(b.value - dur - raw) < Math.abs(a.value - raw))) {
+          start = b.value - dur;
+          snap = b.snap;
+        }
+        const lane = laneKey ? doc.tracks.find((t) => t.id === laneKey) : null;
+        const trackId = lane && lane.kind === trackKind ? lane.id : state.kind === 'clip-move' ? state.trackId : clip.trackId;
+        state = { kind: 'clip-move', id: clip.id, start: Math.max(0, start), trackId, snap };
+        setDrag(state);
+      },
+      () => {
+        if (state.kind === 'clip-move') apply('Move clip', (d) => ops.moveClip(d, clip.id, state.kind === 'clip-move' ? state.start : 0, state.kind === 'clip-move' ? state.trackId : undefined));
+        setDrag(null);
+      },
+    );
+  };
+
+  const startClipTrim = (e: RPointerEvent, clip: Clip, edge: 'start' | 'end') => {
+    if (e.button !== 0) return;
+    select({ kind: 'clip', id: clip.id });
+    const base = edge === 'start' ? clip.startTicks : ops.clipEnd(clip);
+    let value = base;
+    beginDrag(
+      e,
+      (dt) => {
+        const s = snapValue(base + dt, clip.id);
+        value = s.value;
+        setDrag({ kind: 'clip-trim', id: clip.id, edge, value, snap: s.snap });
+      },
+      () => {
+        apply(edge === 'start' ? 'Trim start' : 'Trim end', (d) => (edge === 'start' ? ops.trimClipStart(d, clip.id, value) : ops.trimClipEnd(d, clip.id, value)));
+        setDrag(null);
+      },
+    );
+  };
+
+  const startTimedMove = (e: RPointerEvent, item: 'text' | 'caption', t: TextOverlay | CaptionCue) => {
+    if (e.button !== 0) return;
+    select({ kind: item, id: t.id });
+    const len = t.endTicks - t.startTicks;
+    let start = t.startTicks;
+    beginDrag(
+      e,
+      (dt) => {
+        const raw = Math.max(0, t.startTicks + dt);
+        const a = snapValue(raw, t.id);
+        const b = snapValue(raw + len, t.id);
+        start = b.snap !== null && a.snap === null ? b.value - len : a.value;
+        setDrag({ kind: 'timed-move', item, id: t.id, start: Math.max(0, start), snap: a.snap ?? b.snap });
+      },
+      () => {
+        apply(item === 'text' ? 'Move text' : 'Move caption', (d) => ops.moveTimed(d, item, t.id, Math.max(0, start)));
+        setDrag(null);
+      },
+    );
+  };
+
+  const startTimedTrim = (e: RPointerEvent, item: 'text' | 'caption', t: TextOverlay | CaptionCue, edge: 'start' | 'end') => {
+    if (e.button !== 0) return;
+    select({ kind: item, id: t.id });
+    const base = edge === 'start' ? t.startTicks : t.endTicks;
+    let value = base;
+    beginDrag(
+      e,
+      (dt) => {
+        const s = snapValue(base + dt, t.id);
+        value = s.value;
+        setDrag({ kind: 'timed-trim', item, id: t.id, edge, value, snap: s.snap });
+      },
+      () => {
+        apply('Trim', (d) => ops.trimTimed(d, item, t.id, edge, value));
+        setDrag(null);
+      },
+    );
+  };
+
+  // Drop from the media bin.
+  useEffect(() => {
+    if (!binDrag) return;
+    const up = (ev: PointerEvent) => {
+      const bd = store.get().binDrag;
+      store.set({ binDrag: null });
+      if (!bd) return;
+      const laneEl = (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null)?.closest('[data-lane]') as HTMLElement | null;
+      if (!laneEl) return;
+      const t = Math.round(xToTicks(ev.clientX));
+      const lane = doc.tracks.find((x) => x.id === laneEl.dataset.lane);
+      const asset = doc.assets.find((a) => a.id === bd.assetId);
+      if (!asset) return;
+      const kindOk = lane && lane.kind === ops.trackKindFor(asset.kind);
+      let clipId = '';
+      if (
+        apply('Add clip', (d) => {
+          const r = ops.addClip(d, asset.id, { trackId: kindOk ? lane!.id : undefined, atTicks: t });
+          clipId = r.clipId;
+          return r.doc;
+        })
+      )
+        select({ kind: 'clip', id: clipId });
+    };
+    window.addEventListener('pointerup', up, { once: true });
+    return () => window.removeEventListener('pointerup', up);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [!!binDrag, doc, pxPerTick]);
+
+  const onWheel = (e: RWheelEvent) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    const el = scrollRef.current!;
+    const anchorTicks = xToTicks(e.clientX);
+    const next = Math.max(8, Math.min(600, zoom * (e.deltaY < 0 ? 1.2 : 1 / 1.2)));
+    setZoom(next);
+    requestAnimationFrame(() => {
+      const r = el.getBoundingClientRect();
+      el.scrollLeft = Math.max(0, anchorTicks * (next / fps) - (e.clientX - r.left - HEADER_W));
+    });
+  };
+
+  const fitZoom = () => {
+    const el = scrollRef.current!;
+    const sec = Math.max(1, doc.project.durationTicks / fps);
+    setZoom((el.clientWidth - HEADER_W - 40) / sec);
+    el.scrollLeft = 0;
+  };
+
+  const snapLine = drag?.snap ?? null;
+
+  return (
+    <section className="timeline panel" aria-label="Timeline">
+      <div className="tl-toolbar" role="toolbar" aria-label="Timeline tools">
+        <button className="btn small" onClick={splitAtPlayhead} title="Split at playhead (S)">
+          <IconSplit size={16} /> Split
+        </button>
+        <button className="btn small" onClick={() => deleteSelection(false)} disabled={!selection} title="Delete selection (Delete)">
+          <IconTrash size={16} /> Delete
+        </button>
+        <button className="btn small" onClick={() => deleteSelection(true)} disabled={selection?.kind !== 'clip'} title="Delete and close the gap (Shift+Delete)">
+          <IconRipple size={16} /> Ripple delete
+        </button>
+        <button className="btn small" onClick={removeGaps} title="Close gaps on the selected clip's track, or on every track">
+          <IconGap size={16} /> Remove gaps
+        </button>
+        <span className="divider" aria-hidden="true" />
+        <button
+          className={`btn small toggle-btn${snapping ? ' on' : ''}`}
+          aria-pressed={snapping}
+          onClick={() => store.set({ snapping: !snapping })}
+          title="Snap to edit points and the playhead (N)"
+        >
+          <IconMagnet size={16} /> Snap
+        </button>
+        <span className="spacer" />
+        <button className="icon-btn" onClick={() => setZoom(zoom / 1.4)} aria-label="Zoom out" title="Zoom out (-)">
+          <IconZoomOut />
+        </button>
+        <input
+          type="range"
+          className="zoom-slider"
+          min={Math.log(8)}
+          max={Math.log(600)}
+          step={0.01}
+          value={Math.log(zoom)}
+          onChange={(e) => setZoom(Math.exp(Number(e.target.value)))}
+          aria-label="Timeline zoom"
+          aria-valuetext={`${Math.round(zoom)} pixels per second`}
+        />
+        <button className="icon-btn" onClick={() => setZoom(zoom * 1.4)} aria-label="Zoom in" title="Zoom in (+)">
+          <IconZoomIn />
+        </button>
+        <button className="icon-btn" onClick={fitZoom} aria-label="Fit timeline to window" title="Fit to window">
+          <IconFit />
+        </button>
+      </div>
+
+      <div className="tl-scroll" ref={scrollRef} onWheel={onWheel}>
+        <div className="tl-content" style={{ width: contentW + HEADER_W }}>
+          <Ruler fps={fps} pxPerTick={pxPerTick} width={contentW} duration={doc.project.durationTicks} onScrub={scrubFrom} />
+          <div className="tl-lanes">
+            {lanes.map((lane) => (
+              <div key={lane.key} className={`tl-row kind-${lane.kind}`} style={{ height: lane.height }}>
+                <LaneHeader lane={lane} />
+                <div
+                  className={`tl-lane${binDrag && lane.track ? ' drop-target' : ''}`}
+                  data-lane={lane.track?.id ?? lane.key}
+                  style={{ width: contentW }}
+                  onPointerDown={(e) => {
+                    if (e.target === e.currentTarget) {
+                      select(null);
+                      scrubFrom(e);
+                    }
+                  }}
+                >
+                  {lane.kind === 'text' &&
+                    doc.textOverlays.map((t) => (
+                      <TimedItem
+                        key={t.id}
+                        item="text"
+                        t={t}
+                        label={t.text}
+                        fps={fps}
+                        pxPerTick={pxPerTick}
+                        drag={drag}
+                        selected={isSel(selection, 'text', t.id)}
+                        onMove={startTimedMove}
+                        onTrim={startTimedTrim}
+                      />
+                    ))}
+                  {lane.kind === 'caption' &&
+                    doc.captions.map((c) => (
+                      <TimedItem
+                        key={c.id}
+                        item="caption"
+                        t={c}
+                        label={c.text}
+                        fps={fps}
+                        pxPerTick={pxPerTick}
+                        drag={drag}
+                        selected={isSel(selection, 'caption', c.id)}
+                        dim={!doc.captionStyle.enabled}
+                        onMove={startTimedMove}
+                        onTrim={startTimedTrim}
+                      />
+                    ))}
+                  {lane.track &&
+                    doc.clips
+                      .filter((c) => c.trackId === lane.track!.id && !(drag?.kind === 'clip-move' && drag.id === c.id))
+                      .map((c) => (
+                        <ClipItem
+                          key={c.id}
+                          doc={doc}
+                          clip={c}
+                          asset={doc.assets.find((a) => a.id === c.assetId)!}
+                          offline={!!status[c.assetId]?.offline}
+                          pxPerTick={pxPerTick}
+                          drag={drag}
+                          selected={isSel(selection, 'clip', c.id)}
+                          muted={lane.track!.muted}
+                          onMove={startClipMove}
+                          onTrim={startClipTrim}
+                        />
+                      ))}
+                  {lane.track && drag?.kind === 'clip-move' && drag.trackId === lane.track.id && (
+                    <GhostClip doc={doc} drag={drag} pxPerTick={pxPerTick} />
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+          {snapLine !== null && <div className="snap-line" style={{ left: HEADER_W + snapLine * pxPerTick }} aria-hidden="true" />}
+          <PlayheadLine pxPerTick={pxPerTick} />
+        </div>
+      </div>
+      {drag && <DragReadout drag={drag} fps={fps} doc={doc} />}
+    </section>
+  );
+}
+
+const isSel = (s: Selection | null, kind: Selection['kind'], id: string) => s?.kind === kind && s.id === id;
+
+function LaneHeader({ lane }: { lane: Lane }) {
+  const t = lane.track;
+  return (
+    <div className="tl-head" style={{ width: HEADER_W }}>
+      <span className="tl-head-name">{lane.label}</span>
+      {t && (
+        <button
+          className={`icon-btn small${t.muted ? ' danger' : ''}`}
+          aria-pressed={t.muted}
+          aria-label={t.muted ? `Unmute ${t.name} track audio` : `Mute ${t.name} track audio`}
+          title={t.muted ? 'Track audio muted — click to unmute' : 'Mute track audio'}
+          onClick={() => apply(t.muted ? 'Unmute track' : 'Mute track', (d) => ops.setTrackMuted(d, t.id, !t.muted))}
+        >
+          {t.muted ? <IconMute size={15} /> : <IconVolume size={15} />}
+        </button>
+      )}
+    </div>
+  );
+}
+
+const Ruler = memo(function Ruler({ fps, pxPerTick, width, duration, onScrub }: { fps: number; pxPerTick: number; width: number; duration: number; onScrub: (e: RPointerEvent) => void }) {
+  const { major, minor } = rulerStep(pxPerTick * fps, fps);
+  const ticks: ReactNode[] = [];
+  const total = Math.ceil(width / pxPerTick);
+  for (let t = 0; t <= total; t += minor) {
+    const isMajor = t % major === 0;
+    ticks.push(
+      <span key={t} className={`rt${isMajor ? ' major' : ''}`} style={{ left: t * pxPerTick }}>
+        {isMajor && <span className="rt-label">{formatTimecode(t, fps)}</span>}
+      </span>,
+    );
+    if (ticks.length > 2000) break;
+  }
+  return (
+    <div className="tl-ruler" style={{ height: RULER_H }}>
+      <div className="tl-head ruler-head" style={{ width: HEADER_W }}>
+        <span className="tl-head-name">{formatTimecode(duration, fps)}</span>
+      </div>
+      <div className="ruler-body" style={{ width }} onPointerDown={onScrub} title="Click or drag to move the playhead (keyboard: ←/→, ↑/↓, Home/End)" aria-hidden="true">
+        {ticks}
+        <span className="ruler-end" style={{ left: duration * pxPerTick }} aria-hidden="true" />
+      </div>
+    </div>
+  );
+});
+
+function PlayheadLine({ pxPerTick }: { pxPerTick: number }) {
+  const ph = usePlayhead();
+  return (
+    <div className="playhead" style={{ transform: `translateX(${HEADER_W + ph * pxPerTick}px)` }} aria-hidden="true">
+      <span className="playhead-knob" />
+    </div>
+  );
+}
+
+function clipGeometry(clip: Clip, drag: DragState | null) {
+  let start = clip.startTicks;
+  let end = ops.clipEnd(clip);
+  if (drag?.kind === 'clip-trim' && drag.id === clip.id) {
+    if (drag.edge === 'start') start = Math.min(Math.max(drag.value, clip.startTicks - clip.inTicks), end - 1);
+    else end = Math.max(drag.value, start + 1);
+  }
+  return { start, end };
+}
+
+function ClipItem({
+  doc,
+  clip,
+  asset,
+  offline,
+  pxPerTick,
+  drag,
+  selected,
+  muted,
+  onMove,
+  onTrim,
+}: {
+  doc: ProjectDoc;
+  clip: Clip;
+  asset: Asset;
+  offline: boolean;
+  pxPerTick: number;
+  drag: DragState | null;
+  selected: boolean;
+  muted: boolean;
+  onMove: (e: RPointerEvent, c: Clip) => void;
+  onTrim: (e: RPointerEvent, c: Clip, edge: 'start' | 'end') => void;
+}) {
+  const fps = doc.project.fps;
+  const { start, end } = clipGeometry(clip, drag);
+  const dur = end - start;
+  const w = Math.max(4, dur * pxPerTick);
+  const strip = asset.stripPath && !offline ? backend.mediaUrl(asset.stripPath) : null;
+  const xf = clip.transitionIn?.durationTicks ?? 0;
+  const audible = asset.hasAudio && !clip.muted && !muted;
+  return (
+    <div
+      className={`clip kind-${asset.kind}${selected ? ' selected' : ''}${offline ? ' offline' : ''}`}
+      style={{ left: start * pxPerTick, width: w }}
+      onPointerDown={(e) => onMove(e, clip)}
+    >
+      <button
+        className="clip-body"
+        aria-label={`${asset.name}, ${asset.kind} clip from ${formatTimecode(start, fps)} for ${formatTimecode(dur, fps)}${offline ? ', media offline' : ''}${clip.transitionIn ? ', crossfades in' : ''}`}
+        aria-pressed={selected}
+        onClick={() => select({ kind: 'clip', id: clip.id })}
+        onFocus={() => select({ kind: 'clip', id: clip.id })}
+        style={strip ? { backgroundImage: `url("${strip}")` } : undefined}
+      >
+        <span className="clip-label">
+          {asset.name}
+          {clip.muted && asset.hasAudio ? ' · muted' : ''}
+        </span>
+        {xf > 0 && <span className="xfade" style={{ width: xf * pxPerTick }} title={`Crossfade ${formatTimecode(xf, fps)}`} />}
+        {audible && (clip.fadeInTicks > 0 || clip.fadeOutTicks > 0) && (
+          <svg className="fades" width={w} height="100%" viewBox={`0 0 ${w} 10`} preserveAspectRatio="none" aria-hidden="true">
+            <polyline
+              points={`0,10 ${(clip.fadeInTicks * pxPerTick).toFixed(1)},0 ${(w - clip.fadeOutTicks * pxPerTick).toFixed(1)},0 ${w},10`}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1"
+              vectorEffect="non-scaling-stroke"
+            />
+          </svg>
+        )}
+        {offline && <span className="offline-tag">Offline</span>}
+      </button>
+      {selected && (
+        <>
+          <span className="trim-handle start" onPointerDown={(e) => onTrim(e, clip, 'start')} title="Drag to trim start (or press Q at the playhead)" aria-hidden="true" />
+          <span className="trim-handle end" onPointerDown={(e) => onTrim(e, clip, 'end')} title="Drag to trim end (or press W at the playhead)" aria-hidden="true" />
+        </>
+      )}
+    </div>
+  );
+}
+
+function GhostClip({ doc, drag, pxPerTick }: { doc: ProjectDoc; drag: Extract<DragState, { kind: 'clip-move' }>; pxPerTick: number }) {
+  const clip = doc.clips.find((c) => c.id === drag.id);
+  if (!clip) return null;
+  const asset = doc.assets.find((a) => a.id === clip.assetId)!;
+  return (
+    <div className={`clip kind-${asset.kind} ghost selected`} style={{ left: drag.start * pxPerTick, width: ops.clipDuration(clip) * pxPerTick }} aria-hidden="true">
+      <span className="clip-body">
+        <span className="clip-label">{asset.name}</span>
+      </span>
+    </div>
+  );
+}
+
+function TimedItem({
+  item,
+  t,
+  label,
+  fps,
+  pxPerTick,
+  drag,
+  selected,
+  dim,
+  onMove,
+  onTrim,
+}: {
+  item: 'text' | 'caption';
+  t: TextOverlay | CaptionCue;
+  label: string;
+  fps: number;
+  pxPerTick: number;
+  drag: DragState | null;
+  selected: boolean;
+  dim?: boolean;
+  onMove: (e: RPointerEvent, item: 'text' | 'caption', t: TextOverlay | CaptionCue) => void;
+  onTrim: (e: RPointerEvent, item: 'text' | 'caption', t: TextOverlay | CaptionCue, edge: 'start' | 'end') => void;
+}) {
+  let start = t.startTicks;
+  let end = t.endTicks;
+  if (drag && 'id' in drag && drag.id === t.id) {
+    if (drag.kind === 'timed-move') {
+      end = drag.start + (end - start);
+      start = drag.start;
+    } else if (drag.kind === 'timed-trim') {
+      if (drag.edge === 'start') start = Math.min(drag.value, end - 1);
+      else end = Math.max(drag.value, start + 1);
+    }
+  }
+  return (
+    <div className={`timed kind-${item}${selected ? ' selected' : ''}${dim ? ' dim' : ''}`} style={{ left: start * pxPerTick, width: Math.max(4, (end - start) * pxPerTick) }} onPointerDown={(e) => onMove(e, item, t)}>
+      <button
+        className="timed-body"
+        aria-label={`${item === 'text' ? 'Text' : 'Caption'} “${label}”, ${formatTimecode(start, fps)} to ${formatTimecode(end, fps)}`}
+        aria-pressed={selected}
+        onClick={() => select({ kind: item, id: t.id })}
+        onFocus={() => select({ kind: item, id: t.id })}
+      >
+        {label.split('\n')[0]}
+      </button>
+      {selected && (
+        <>
+          <span className="trim-handle start" onPointerDown={(e) => onTrim(e, item, t, 'start')} aria-hidden="true" />
+          <span className="trim-handle end" onPointerDown={(e) => onTrim(e, item, t, 'end')} aria-hidden="true" />
+        </>
+      )}
+    </div>
+  );
+}
+
+function DragReadout({ drag, fps, doc }: { drag: DragState; fps: number; doc: ProjectDoc }) {
+  let text = '';
+  if (drag.kind === 'clip-move') text = `Start ${formatTimecode(drag.start, fps)}`;
+  else if (drag.kind === 'clip-trim') {
+    const c = doc.clips.find((x) => x.id === drag.id);
+    if (c) {
+      const g = clipGeometry(c, drag);
+      text = `${drag.edge === 'start' ? 'In' : 'Out'} · duration ${formatTimecode(g.end - g.start, fps)}`;
+    }
+  } else if (drag.kind === 'timed-move') text = `Start ${formatTimecode(drag.start, fps)}`;
+  else text = `${drag.edge === 'start' ? 'Start' : 'End'} ${formatTimecode(drag.value, fps)}`;
+  return (
+    <div className="drag-readout" role="status" aria-live="polite">
+      {text}
+      {drag.snap !== null && <span className="snapped">snapped</span>}
+    </div>
+  );
+}

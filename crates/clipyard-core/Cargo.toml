@@ -1,0 +1,26 @@
+[package]
+name = "clipyard-core"
+description = "Clipyard media/render orchestration: FFmpeg discovery, probing, proxies, render plans and jobs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "clipyard_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "clipyard-cli"
+path = "src/bin/clipyard-cli.rs"
+
+[features]
+# Lets a release build honour the full-disk simulation switches used by the acceptance tests.
+test-hooks = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+thiserror = "2"
+fs2 = "0.4"
