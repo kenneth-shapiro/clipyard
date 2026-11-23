@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { ResolutionPreset } from '../model/doc';
+import { dimensionsFor, resolutionOptions, type ResolutionPreset } from '../model/doc';
 import { SUPPORTED_FPS } from '../model/ticks';
 import type { AspectPreset } from '../model/types';
 import {
@@ -28,6 +28,7 @@ export function Welcome() {
   const [aspect, setAspect] = useState<AspectPreset>('9:16');
   const [resolution, setResolution] = useState<ResolutionPreset>('1080p');
   const [fps, setFps] = useState(30);
+  const size = dimensionsFor(aspect, resolution);
   const [nameError, setNameError] = useState<string | null>(null);
   const [recents, setRecents] = useState(recentProjects());
 
@@ -111,10 +112,7 @@ export function Welcome() {
                 label="Resolution"
                 value={resolution}
                 onChange={setResolution}
-                options={[
-                  { value: '1080p', label: '1080p' },
-                  { value: '720p', label: '720p' },
-                ]}
+                options={resolutionOptions(aspect)}
               />
               <div className="field">
                 <label htmlFor="np-fps">Frame rate</label>
@@ -127,7 +125,9 @@ export function Welcome() {
                 </select>
               </div>
             </div>
-            <p className="field-hint">Timing is stored in whole frames at this rate. It can't be changed later.</p>
+            <p className="field-hint">
+              {size.width}×{size.height} canvas. Timing is stored in whole frames at this rate; the frame rate can't be changed later.
+            </p>
             <button className="btn primary wide" type="submit" disabled={!!busy}>
               Create project
             </button>

@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { placeRect, rotatedRect } from '../model/composition';
-import { dimensionsFor, resolutionOf, type ResolutionPreset } from '../model/doc';
+import { dimensionsFor, resolutionOf, resolutionOptions, type ResolutionPreset } from '../model/doc';
 import { ADJUST_GROUPS, adjustRange, FILTERS, spillType } from '../model/look';
 import * as ops from '../model/ops';
 import { formatSeconds, formatTimecode } from '../model/ticks';
@@ -148,10 +148,7 @@ function ProjectInspector({ doc }: { doc: ProjectDoc }) {
           label="Resolution"
           value={res}
           onChange={(r) => setCanvas(p.aspect, r)}
-          options={[
-            { value: '1080p', label: '1080p' },
-            { value: '720p', label: '720p' },
-          ]}
+          options={resolutionOptions(p.aspect)}
         />
         <ColorField label="Background" value={p.background} onChange={(v) => apply('Background colour', (d) => ops.setBackground(d, v), 'bg')} />
         <dl className="facts">

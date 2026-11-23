@@ -512,6 +512,36 @@ async function main() {
       const strip = (s) => s.replace(/"savedAt": "[^"]+"/, '');
       return { same: strip(before) === strip(c.serialize()), layers: D().adjustments.length, filters: D().clips.filter(x => x.filter).length };`);
     log('Save → reopen keeps adjustment layers, filters, canvas colour and masks', rt.same && rt.layers === 2 && rt.filters === 2, rt);
+
+    // ── 2K canvas: the New project form offers 720p / 1080p / 2K; a 16:9 2K project exports at 2560×1440.
+    const k2 = await app.evaluate(`${C}
+      await A.closeProject(); await wait(500);
+      const radios = () => qa('[role=radiogroup][aria-label=Resolution] [role=radio]');
+      const labels = radios().map(b => b.textContent);
+      qa('.aspect-tile').find(b => b.querySelector('.aspect-label').textContent === '16:9').click(); await wait(150);
+      radios().find(b => b.textContent === '2K').click(); await wait(150);
+      const title = radios().find(b => b.textContent === '2K').title;
+      const hint = qa('.field-hint').map(p => p.textContent).find(t => /canvas/.test(t));
+      await type(q('#np-name'), '2K canvas');
+      qa('button').find(b => b.textContent === 'Create project').click();
+      for (let i = 0; i < 40 && S().screen !== 'editor'; i++) await wait(250);
+      await wait(400);
+      const picked = q('.inspector [aria-label=Resolution] [aria-checked=true]')?.textContent;
+      const [harborId] = await A.importPaths(${JSON.stringify([harbor])});
+      A.addAssetToTimeline(harborId); await wait(300);
+      return { labels, title, hint, picked, size: [D().project.width, D().project.height] };`);
+    const k2Out = join(work, 'panels-2k.mp4');
+    rmSync(k2Out, { force: true });
+    const k2Job = await app.evaluate(`${C}
+      const job = await A.startExport(${JSON.stringify(k2Out)}, { quality: 'draft', encoder: 'software', range: { startTicks: 0, endTicks: 30 } });
+      return { state: job && job.state, note: S().export.note };`);
+    const k2Probe = existsSync(k2Out) ? execFileSync(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', k2Out]).toString().trim() : '';
+    log(
+      'New project offers 720p / 1080p / 2K; a 16:9 2K project is 2560×1440 and exports at that size',
+      k2.labels.join() === '720p,1080p,2K' && k2.title === '2560×1440' && /^2560×1440 canvas/.test(k2.hint ?? '') && k2.picked === '2K' && k2.size.join() === '2560,1440' && k2Job.state === 'succeeded' && k2Probe === '2560,1440',
+      { ...k2, job: k2Job, probe: k2Probe },
+    );
+    await app.shot('panels-2k');
   } finally {
     await app.close();
   }

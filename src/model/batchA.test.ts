@@ -1,7 +1,7 @@
 /** Batch A: keyframes, colour & LUT, chroma key, masks, blurred backgrounds, export options, canvas shapes, file v3. */
 import { describe, expect, it } from 'vitest';
 import { audioGain, buildComposition, layerGeom, videoAlpha, wipeCut } from './composition';
-import { dimensionsFor, sizeForShortSide } from './doc';
+import { createDoc, dimensionsFor, resolutionOf, resolutionOptions, sizeForShortSide } from './doc';
 import { keyframeValue, scaleKeyframes, shiftKeyframes } from './keyframes';
 import { curveParams, curveValue, keyParams, keyYuv, saturationMatrix, spillType, vignetteFactor, wbGains } from './look';
 import * as ops from './ops';
@@ -233,6 +233,21 @@ describe('export options and canvas shapes', () => {
     expect(dimensionsFor('21:9', '720p')).toEqual({ width: 1680, height: 720 });
     expect(sizeForShortSide('9:16', 2160)).toEqual({ width: 2160, height: 3840 });
     expect(sizeForShortSide('3:4', 1440)).toEqual({ width: 1440, height: 1920 });
+  });
+
+  it('offers a 2K (1440p) project canvas', () => {
+    expect(dimensionsFor('16:9', '1440p')).toEqual({ width: 2560, height: 1440 });
+    expect(dimensionsFor('9:16', '1440p')).toEqual({ width: 1440, height: 2560 });
+    expect(resolutionOptions('16:9').map((o) => [o.label, o.title])).toEqual([
+      ['720p', '1280×720'],
+      ['1080p', '1920×1080'],
+      ['2K', '2560×1440'],
+    ]);
+    const doc = createDoc({ name: '2K', aspect: '16:9', resolution: '1440p', fps: 30 });
+    expect([doc.project.width, doc.project.height]).toEqual([2560, 1440]);
+    expect(resolutionOf(doc)).toBe('1440p');
+    expect(resolutionOf(createDoc({ name: 'HD', aspect: '1:1', resolution: '1080p', fps: 30 }))).toBe('1080p');
+    expect(resolutionOf(createDoc({ name: 'SD', aspect: '21:9', resolution: '720p', fps: 30 }))).toBe('720p');
   });
 
   it('builds at export resolution with text scaled to match', () => {

@@ -1,6 +1,6 @@
 import type { AspectPreset, CaptionStyle, ProjectDoc, Track, TrackKind } from './types';
 
-export type ResolutionPreset = '1080p' | '720p';
+export type ResolutionPreset = '720p' | '1080p' | '1440p';
 
 let counter = 0;
 /** Short unique id with a readable prefix. Uses crypto randomness where available. */
@@ -49,12 +49,29 @@ export function sizeForShortSide(aspect: AspectPreset, short: number): { width: 
   return a <= b ? { width: short, height: even((short * b) / a) } : { width: even((short * a) / b), height: short };
 }
 
+/** Project resolutions in the order the pickers show them, by the canvas's short side. */
+export const RESOLUTIONS: ReadonlyArray<{ value: ResolutionPreset; label: string; short: number }> = [
+  { value: '720p', label: '720p', short: 720 },
+  { value: '1080p', label: '1080p', short: 1080 },
+  { value: '1440p', label: '2K', short: 1440 },
+];
+
 export function dimensionsFor(aspect: AspectPreset, res: ResolutionPreset): { width: number; height: number } {
-  return sizeForShortSide(aspect, res === '1080p' ? 1080 : 720);
+  return sizeForShortSide(aspect, RESOLUTIONS.find((r) => r.value === res)?.short ?? 1080);
 }
 
+/** The largest preset the canvas reaches (720p for anything smaller). */
 export function resolutionOf(doc: ProjectDoc): ResolutionPreset {
-  return Math.min(doc.project.width, doc.project.height) >= 1080 ? '1080p' : '720p';
+  const short = Math.min(doc.project.width, doc.project.height);
+  return [...RESOLUTIONS].reverse().find((r) => short >= r.short)?.value ?? '720p';
+}
+
+/** Picker options for the project resolution, each titled with its pixel size for `aspect`. */
+export function resolutionOptions(aspect: AspectPreset): Array<{ value: ResolutionPreset; label: string; title: string }> {
+  return RESOLUTIONS.map(({ value, label }) => {
+    const { width, height } = dimensionsFor(aspect, value);
+    return { value, label, title: `${width}×${height}` };
+  });
 }
 
 export function defaultCaptionStyle(height: number): CaptionStyle {
