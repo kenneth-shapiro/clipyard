@@ -2167,13 +2167,80 @@ code {
   background: linear-gradient(90deg, rgba(14, 15, 18, 0.85), rgba(14, 15, 18, 0));
   border-right: 1px dashed rgba(255, 255, 255, 0.6);
 }
-.fades {
+/* The volume line (CapCut's): under a video clip's filmstrip, or across an audio clip's waveform. */
+.vol-band {
   position: absolute;
-  left: 0;
-  top: 2px;
-  height: calc(100% - 4px);
-  color: rgba(255, 255, 255, 0.85);
+  left: 1px;
+  right: 1px;
+  bottom: 1px;
+  z-index: 1;
+  overflow: hidden;
+  border-radius: 0 0 5px 5px;
   pointer-events: none;
+}
+.vol-band.kind-video {
+  background: rgba(8, 26, 25, 0.78);
+  border-top: 1px solid rgba(95, 212, 196, 0.25);
+}
+.vol-band.kind-audio {
+  top: 1px;
+  border-radius: 5px;
+}
+.vol-band svg {
+  position: absolute;
+  left: -1px;
+  top: 0;
+  overflow: visible;
+}
+.vol-wave {
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+  opacity: 0.8;
+}
+.vol-line {
+  fill: none;
+  stroke: #eafffb;
+  stroke-width: 1.25;
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9));
+}
+.vol-band.dim .vol-line {
+  stroke-dasharray: 3 3;
+  opacity: 0.55;
+}
+.vol-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 10;
+  pointer-events: stroke;
+  cursor: ns-resize;
+}
+.vol-band:has(.vol-hit:hover) .vol-line {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.vol-tip {
+  position: absolute;
+  top: -24px;
+  z-index: 6;
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: #0b0c0f;
+  border: 1px solid var(--line-2);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+/* A video clip with a waveform strip: badges go top right, clear of the name and the strip. */
+.clip.kind-video.has-vol .clip-badges {
+  left: auto;
+  right: 4px;
+  top: 3px;
+  bottom: auto;
 }
 .trim-handle {
   position: absolute;

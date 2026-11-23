@@ -61,6 +61,7 @@ import {
   type VariantKind,
 } from '../state/store';
 import { AspectPicker } from './AspectPicker';
+import { fromDb, toDb } from './volume';
 import { ColorField, NumberField, RotationDial, Segmented, SliderField, TimecodeInput, Toggle } from './fields';
 import {
   IconAlignBottom,
@@ -242,8 +243,6 @@ const DIRECTION_OPTIONS: Array<{ value: TransitionDirection; label: string; titl
   { value: 'down', label: '↓', title: 'Downwards' },
 ];
 
-const toDb = (gain: number): number => (gain <= 0.001 ? -60 : Math.max(-60, Math.round(20 * Math.log10(gain) * 10) / 10));
-const fromDb = (db: number): number => (db <= -60 ? 0 : 10 ** (db / 20));
 
 type ClipTab = 'video' | 'audio' | 'speed' | 'adjust';
 type VideoSub = 'basic' | 'removebg' | 'mask';

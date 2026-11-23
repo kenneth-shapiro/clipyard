@@ -86,9 +86,15 @@ async function launch(port) {
     await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', buttons: 0, clickCount: 1, modifiers });
     await sleep(250);
   };
+  /** One raw mouse event (for checking the screen in the middle of a drag). */
+  const mouse = async (type, p, buttons = 0, modifiers = 0) => {
+    await send('Input.dispatchMouseEvent', { type, x: p.x, y: p.y, button: 'left', buttons, clickCount: type === 'mouseMoved' ? 0 : 1, modifiers });
+    await sleep(60);
+  };
   return {
     evaluate,
     drag,
+    mouse,
     size,
     setSize,
     shot: async (name) => {
@@ -347,6 +353,53 @@ async function main() {
       await type(byLabel('Fade in value'), 0.5);
       return { speed, keep, after: clip('${ids.h}').speed, fade: clip('${ids.h}').fadeInTicks };`);
     log('Speed: typing a duration sets the speed; Change audio pitch is the inverse of keep pitch; audio fades are in seconds', sp.speed === 2 && sp.keep === false && sp.after === 1 && sp.fade === 15, sp);
+
+    // ── Volume line on timeline clips (CapCut's): drag it up or down, see the dB while dragging.
+    const vl = await app.evaluate(`${C}
+      A.select(null); await wait(200);
+      const el = q('[data-clip="${ids.h}"]');
+      const hit = el.querySelector('.vol-hit');
+      const band = el.querySelector('.vol-band.kind-video');
+      const wave = !!el.querySelector('.vol-wave') && getComputedStyle(el.querySelector('.vol-wave')).backgroundImage.startsWith('url');
+      const r = hit.getBoundingClientRect();
+      return { band: !!band, wave, at: { x: r.x + r.width / 2, y: r.y + r.height / 2 }, vol: clip('${ids.h}').volume, audioBand: !!q('[data-clip="${ids.mu}"] .vol-band.kind-audio') };`);
+    await app.mouse('mouseMoved', vl.at);
+    await app.mouse('mousePressed', vl.at, 1);
+    await app.mouse('mouseMoved', { x: vl.at.x, y: vl.at.y - 1 }, 1);
+    const volSnap = await app.evaluate(`${C} return { vol: clip('${ids.h}').volume, tip: q('.vol-tip')?.textContent };`);
+    await app.mouse('mouseMoved', { x: vl.at.x, y: vl.at.y - 3 }, 1);
+    await app.mouse('mouseMoved', { x: vl.at.x + 20, y: vl.at.y - 6 }, 1);
+    const mid = await app.evaluate(`${C} return { vol: clip('${ids.h}').volume, tip: q('.vol-tip')?.textContent, sel: S().selection };`);
+    await app.mouse('mouseReleased', { x: vl.at.x + 20, y: vl.at.y - 6 }, 0);
+    const up = await app.evaluate(`${C}
+      await wait(150);
+      const after = clip('${ids.h}').volume; const tipGone = !q('.vol-tip');
+      A.undo(); await wait(150);
+      return { after, tipGone, undone: clip('${ids.h}').volume };`);
+    await app.drag(vl.at, { x: vl.at.x, y: vl.at.y + 90 });
+    const silent = await app.evaluate(`${C} const v = clip('${ids.h}').volume; A.undo(); await wait(100); return v;`);
+    log(
+      'Volume line: video clips get a waveform strip with the line; dragging it shows the dB, snaps to 0 dB, sets the volume in one undo step; to the bottom is silent',
+      vl.band && vl.wave && vl.audioBand && vl.vol === 1 && volSnap.vol === 1 && volSnap.tip === '0.0 dB' && mid.vol > 1.2 && /^\+\d+\.\d dB$/.test(mid.tip ?? '') && mid.sel?.kind === 'clip' && mid.sel?.id === ids.h && up.tipGone && up.after === mid.vol && up.undone === 1 && silent === 0,
+      { ...vl, volSnap, mid, up, silent },
+    );
+    await app.evaluate(`${C} A.seek(clip('${ids.h}').startTicks + 30); A.select({ kind: 'clip', id: '${ids.h}' }); await wait(300); return true;`);
+    await app.shot('panels-volume-line');
+    // Keyframed volume: the line follows the curve, and dragging sets the keyframe at the playhead.
+    const kv = await app.evaluate(`${C}
+      const st = clip('${ids.h}').startTicks;
+      A.apply('kf', d => c.ops.setKeyframe(c.ops.setKeyframe(d, '${ids.h}', 'volume', 20, 0.5), '${ids.h}', 'volume', 60, 1));
+      A.seek(st + 40); await wait(300);
+      // A point on the drawn curve at clip frame 40 (where the playhead is).
+      const el = q('[data-clip="${ids.h}"]'); const hit = el.querySelector('.vol-hit');
+      const pxPerTick = el.getBoundingClientRect().width / c.ops.clipDuration(clip('${ids.h}'));
+      const pts = hit.getAttribute('points').split(' ').map(p => p.split(',').map(Number));
+      const [px, py] = pts.reduce((b, p) => Math.abs(p[0] - 40 * pxPerTick) < Math.abs(b[0] - 40 * pxPerTick) ? p : b);
+      const sr = el.querySelector('.vol-band svg').getBoundingClientRect();
+      return { pts: pts.length, before: c.ops.propValueAt(clip('${ids.h}'), 'volume', 40), from: { x: sr.left + px, y: sr.top + py } };`);
+    await app.drag(kv.from, { x: kv.from.x, y: kv.from.y - 4 });
+    const kv2 = await app.evaluate(`${C} const cl = clip('${ids.h}'); const r = { keys: cl.keyframes.volume.map(k => [k.t, +k.v.toFixed(3)]) }; A.undo(); A.undo(); await wait(150); return r;`);
+    log('Volume line follows keyframed volume, and dragging it sets a keyframe at the playhead', kv.pts > 10 && kv2.keys.length === 3 && kv2.keys.some(([t, v]) => t === 40 && v > kv.before), { ...kv, ...kv2 });
 
     // ── Player: rulers, a guide dragged out of the ruler, safe zone, zoom, performance quality.
     const pv = await app.evaluate(`${C}

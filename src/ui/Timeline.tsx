@@ -8,6 +8,7 @@ import {
   apply,
   applyLook,
   applyTransitionToClip,
+  clipFrameAtPlayhead,
   deleteSelection,
   docOf,
   toast,
@@ -24,6 +25,7 @@ import {
   type Selection,
 } from '../state/store';
 import { IconFit, IconGap, IconMagnet, IconMute, IconRipple, IconSplit, IconTrash, IconVolume, IconZoomIn, IconZoomOut } from './icons';
+import { dbToLine, formatDb, fromDb, lineToDb, toDb } from './volume';
 
 const TRANSITION_NAMES: Record<TransitionKind, string> = {
   crossfade: 'Dissolve',
@@ -567,6 +569,8 @@ function ClipItem({
   const strip = stripPath && !offline ? backend.mediaUrl(stripPath) : null;
   const xf = clip.transitionIn?.durationTicks ?? 0;
   const audible = asset.hasAudio && !clip.muted && !muted && !clip.audioDetached && !isFreeze;
+  // The clip's own sound: a volume line to drag (dimmed while the clip or its track is muted).
+  const hasVolume = asset.hasAudio && !clip.audioDetached && !isFreeze;
   const transitionName = clip.transitionIn ? TRANSITION_NAMES[clip.transitionIn.kind] : '';
   const badges: Array<{ text: string; title: string }> = [];
   if (isFreeze) badges.push({ text: '❚❚ Freeze', title: 'Freeze frame' });
@@ -592,7 +596,7 @@ function ClipItem({
     .join(', ');
   return (
     <div
-      className={`clip kind-${viewKind}${selected ? ' selected' : ''}${offline ? ' offline' : ''}${isFreeze ? ' freeze' : ''}`}
+      className={`clip kind-${viewKind}${selected ? ' selected' : ''}${offline ? ' offline' : ''}${isFreeze ? ' freeze' : ''}${hasVolume ? ' has-vol' : ''}`}
       style={{ left: start * pxPerTick, width: w }}
       data-clip={clip.id}
       onPointerDown={(e) => onMove(e, clip)}
@@ -619,19 +623,9 @@ function ClipItem({
           </span>
         )}
         {xf > 0 && <span className={`xfade xf-${clip.transitionIn!.kind}`} style={{ width: xf * pxPerTick }} aria-hidden="true" />}
-        {audible && (clip.fadeInTicks > 0 || clip.fadeOutTicks > 0) && (
-          <svg className="fades" width={w} height="100%" viewBox={`0 0 ${w} 10`} preserveAspectRatio="none" aria-hidden="true">
-            <polyline
-              points={`0,10 ${(clip.fadeInTicks * pxPerTick).toFixed(1)},0 ${(w - clip.fadeOutTicks * pxPerTick).toFixed(1)},0 ${w},10`}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1"
-              vectorEffect="non-scaling-stroke"
-            />
-          </svg>
-        )}
         {offline && <span className="offline-tag">Offline</span>}
       </button>
+      {hasVolume && <VolumeLine clip={clip} asset={asset} kind={viewKind === 'audio' ? 'audio' : 'video'} w={w} pxPerTick={pxPerTick} dim={!audible} offline={offline} />}
       {xf > 0 && (
         // The transition is its own item, like CapCut's: click it to edit or delete it.
         <button
@@ -673,6 +667,106 @@ function ClipItem({
         </>
       )}
     </div>
+  );
+}
+
+/** Height of the waveform strip under a video clip's filmstrip, and of an audio clip's body (lane − 8). */
+const VIDEO_WAVE_H = 15;
+const AUDIO_CLIP_H = 34;
+/** Pixels of mouse travel from silent to +12 dB on the volume line. */
+const VOLUME_DRAG_PX = 100;
+
+/**
+ * CapCut's volume line: a line across the clip's waveform at the clip's volume (with the fade
+ * ramps, and following the curve when the volume is keyframed). Drag it up or down to set the
+ * volume; the level shows in dB while dragging and snaps to 0 dB (Alt: no snapping). An animated
+ * volume gets a keyframe at the playhead, like the inspector's slider.
+ */
+function VolumeLine({ clip, asset, kind, w, pxPerTick, dim, offline }: { clip: Clip; asset: Asset; kind: 'video' | 'audio'; w: number; pxPerTick: number; dim: boolean; offline: boolean }) {
+  const [tip, setTip] = useState<{ x: number; db: number } | null>(null);
+  const H = kind === 'audio' ? AUDIO_CLIP_H - 2 : VIDEO_WAVE_H;
+  const dur = ops.clipDuration(clip);
+  const animated = clip.keyframes.volume.length > 0;
+  const gainAt = (k: number) => (animated ? ops.propValueAt(clip, 'volume', k) : clip.volume);
+  const fadeAt = (k: number) => Math.max(0, Math.min(1, clip.fadeInTicks > 0 ? k / clip.fadeInTicks : 1, clip.fadeOutTicks > 0 ? (dur - k) / clip.fadeOutTicks : 1));
+  const yOf = (gain: number) => (2 + (1 - dbToLine(toDb(gain))) * (H - 4)).toFixed(1);
+  const curved = animated || clip.fadeInTicks > 0 || clip.fadeOutTicks > 0;
+  const xs: number[] = [];
+  if (curved) for (let x = 0; x < w; x += 2) xs.push(x);
+  else xs.push(0);
+  xs.push(w);
+  const line = xs.map((x) => `${x.toFixed(1)},${yOf(gainAt(x / pxPerTick) * fadeAt(x / pxPerTick))}`).join(' ');
+  // What you can grab: the line between the fade ramps.
+  const x0 = Math.min(w, clip.fadeInTicks * pxPerTick);
+  const x1 = Math.max(x0, w - clip.fadeOutTicks * pxPerTick);
+  const grab = xs
+    .filter((x) => x >= x0 && x <= x1)
+    .concat(x1)
+    .map((x) => `${x.toFixed(1)},${yOf(gainAt(x / pxPerTick))}`)
+    .join(' ');
+  const wave = kind === 'video' && asset.wavePath && !offline ? backend.mediaUrl(asset.wavePath) : null;
+
+  const onDown = (e: RPointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    select({ kind: 'clip', id: clip.id });
+    const at = animated ? clipFrameAtPlayhead(clip) : null;
+    if (animated && at === null) {
+      toast('info', 'This clip’s volume is animated: move the playhead over the clip to set the volume there.');
+      return;
+    }
+    const db0 = toDb(at !== null ? ops.propValueAt(clip, 'volume', at) : clip.volume);
+    const t0 = dbToLine(db0);
+    const sy = e.clientY;
+    const left = (e.currentTarget as Element).closest('.clip')!.getBoundingClientRect().left;
+    const key = `tlvol:${clip.id}:${Date.now()}`;
+    setTip({ x: e.clientX - left, db: db0 });
+    const move = (ev: PointerEvent) => {
+      // A fixed feel (about 0.5 dB per pixel around 0 dB), however short the strip is.
+      let db = lineToDb(t0 + (sy - ev.clientY) / VOLUME_DRAG_PX);
+      if (!ev.altKey && Math.abs(db) < 0.6) db = 0;
+      setTip({ x: ev.clientX - left, db });
+      apply('Volume', (d) => ops.updateClip(d, clip.id, { volume: fromDb(db) }, at ?? undefined), key);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      setTip(null);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+
+  const fullW = (asset.durationTicks / clip.speed) * pxPerTick;
+  return (
+    <>
+      <span className={`vol-band kind-${kind}${dim ? ' dim' : ''}`} style={{ height: H }}>
+        {wave && (
+          <span
+            className="vol-wave"
+            aria-hidden="true"
+            style={{
+              backgroundImage: `url("${wave}")`,
+              backgroundSize: `${fullW}px 100%`,
+              backgroundPosition: `${(-clip.inTicks / clip.speed) * pxPerTick}px 0`,
+              transform: clip.reversed ? 'scaleX(-1)' : undefined,
+            }}
+          />
+        )}
+        <svg width={w} height={H} aria-hidden="true">
+          <polyline className="vol-line" points={line} />
+          <polyline className="vol-hit" points={grab} onPointerDown={onDown}>
+            <title>{`Volume ${formatDb(toDb(clip.volume))}${animated ? ' (animated)' : ''} — drag up or down to change it`}</title>
+          </polyline>
+        </svg>
+      </span>
+      {tip && (
+        <span className="vol-tip" style={{ left: tip.x }} role="status">
+          {formatDb(tip.db)}
+        </span>
+      )}
+    </>
   );
 }
 
