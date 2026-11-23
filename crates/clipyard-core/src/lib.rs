@@ -6,6 +6,7 @@ pub mod disk;
 pub mod error;
 pub mod ffmpeg;
 pub mod filtergraph;
+pub mod lut;
 pub mod media;
 pub mod plan;
 pub mod project_io;

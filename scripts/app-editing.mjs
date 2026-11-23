@@ -66,7 +66,9 @@ async function launch(port) {
     await sleep(250);
   }
   if (!(await evaluate(`return !!window.__clipyard;`).catch(() => false))) throw new Error('This Clipyard build has no test hooks. Build the test variant with `npm run app:build:test`.');
-  await send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+  // A fixed page size, never bigger than the real window (a bigger page is cropped on screen).
+  const real = await evaluate(`return { w: window.innerWidth, h: window.innerHeight };`);
+  await send('Emulation.setDeviceMetricsOverride', { width: Math.min(1600, real.w), height: Math.min(1000, real.h), deviceScaleFactor: 1, mobile: false });
   return {
     evaluate,
     shot: async (name) => {
@@ -188,7 +190,8 @@ async function main() {
 
     // ── Export through the app and check it independently.
     const ex = await app.evaluate(`${C}
-      const job = await A.startExport(${JSON.stringify(outPath)}, 'draft');
+      // Software encoder: the pixel comparison below should measure rendering, not GPU encoder quality.
+      const job = await A.startExport(${JSON.stringify(outPath)}, { quality: 'draft', encoder: 'software' });
       return { state: job && job.state, v: job && job.verification, frames: D().project.durationTicks, fps: D().project.fps, note: S().export.note, warnings: S().export.outcome && S().export.outcome.warnings, aDur: c.ops.clipDuration(clip('${ids.a}')) };`);
     const v = ex.v ?? {};
     log('Export with every Tier 1 feature succeeds', ex.state === 'succeeded' && existsSync(outPath), ex.note ?? `${v.sizeBytes} bytes, warnings: ${(ex.warnings ?? []).length}`);

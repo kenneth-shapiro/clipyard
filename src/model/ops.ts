@@ -4,16 +4,36 @@
  * is not allowed. The UI never mutates documents directly.
  */
 import { makeTrack, newId } from './doc';
+import {
+  emptyKeyframes,
+  keyframeValue,
+  MAX_KEYFRAME_ROTATION,
+  MAX_KEYFRAMES,
+  scaleKeyframes,
+  shiftKeyframes,
+  upsertKeyframe,
+} from './keyframes';
+import { adjustRange, DEFAULT_KEY_COLOR, filterById, NEUTRAL_ADJUST } from './look';
 import { isTick } from './ticks';
 import {
   EditError,
+  type AdjustmentItem,
   type Asset,
   type AssetKind,
   type CaptionCue,
   type CaptionStyle,
+  type ChromaKey,
   type Clip,
+  type ClipCanvas,
+  type ClipFilter,
+  type ClipLut,
+  type ColorAdjust,
   type Crop,
   type DenoiseLevel,
+  type KeyframeEase,
+  type KeyframeProp,
+  type Mask,
+  type MaskShape,
   type ProjectDoc,
   type TextOverlay,
   type Ticks,
@@ -41,7 +61,8 @@ export const TRANSITION_DIRECTIONS: readonly TransitionDirection[] = ['left', 'r
 /** Transitions whose motion has a direction. */
 export const transitionHasDirection = (k: TransitionKind): boolean => k === 'slide' || k === 'push' || k === 'wipe';
 
-export const DEFAULT_TRANSFORM: Transform = { x: 0.5, y: 0.5, scale: 1, rotation: 0, flipH: false, flipV: false };
+export const DEFAULT_TRANSFORM: Transform = { x: 0.5, y: 0.5, scale: 1, rotation: 0, flipH: false, flipV: false, stretch: 1 };
+export const DEFAULT_CANVAS: ClipCanvas = { kind: 'none', color: '#000000', blur: 2 };
 
 /** Every clip field except identity, placement and source range, at its default. */
 export function clipDefaults(): Omit<Clip, 'id' | 'trackId' | 'assetId' | 'startTicks' | 'inTicks' | 'outTicks'> {
@@ -64,7 +85,28 @@ export function clipDefaults(): Omit<Clip, 'id' | 'trackId' | 'assetId' | 'start
     audioOnly: false,
     detachedFrom: null,
     transitionIn: null,
+    keyframes: emptyKeyframes(),
+    filter: null,
+    color: { ...NEUTRAL_ADJUST },
+    lut: null,
+    chromaKey: null,
+    mask: null,
+    canvas: { ...DEFAULT_CANVAS },
   };
+}
+
+/** Mask shapes in the order CapCut's gallery shows them. */
+export const MASK_SHAPES: readonly MaskShape[] = ['linear', 'mirror', 'ellipse', 'rectangle', 'star', 'heart', 'text'];
+export const MAX_MASK_TEXT = 40;
+
+export function defaultMask(shape: MaskShape): Mask {
+  const band = shape === 'linear' || shape === 'mirror';
+  const wide = shape === 'text';
+  return { shape, text: 'TEXT', x: 0.5, y: 0.5, width: band ? 1 : wide ? 0.8 : 0.6, height: band ? 0.3 : wide ? 0.35 : 0.6, rotation: 0, feather: band ? 0.1 : 0.05, roundness: 0, invert: false };
+}
+
+export function defaultChromaKey(color = DEFAULT_KEY_COLOR): ChromaKey {
+  return { color, strength: 0.3, softness: 0.2, despill: true };
 }
 
 type ClipIdentity = Pick<Clip, 'id' | 'trackId' | 'assetId' | 'startTicks' | 'inTicks' | 'outTicks'>;
@@ -398,7 +440,9 @@ export function trimClipStart(doc: ProjectDoc, clipId: string, newStart: Ticks):
   const maxStart = end - 1;
   const start = Math.min(Math.max(Math.round(newStart), minStart), maxStart);
   if (start === clip.startTicks) return doc;
-  const updated = clampFades(withLength({ ...clip, startTicks: start }, end - start, clip.reversed ? 'in' : 'out'));
+  // Keyframes stay on the same content: their offsets move by the amount the start moved.
+  const moved = { ...clip, startTicks: start, keyframes: shiftKeyframes(clip.keyframes, clip.startTicks - start) };
+  const updated = clampFades(withLength(moved, end - start, clip.reversed ? 'in' : 'out'));
   return finalize(replaceClips(doc, [updated]), [clip.trackId]);
 }
 
@@ -487,7 +531,7 @@ export function splitClip(doc: ProjectDoc, clipId: string, at: Ticks): { doc: Pr
   const rightKeep = clip.reversed ? 'in' : 'out';
   const left = clampFades({ ...withLength(clip, offset, leftKeep), fadeOutTicks: 0, videoFadeOutTicks: 0 });
   const right = clampFades({
-    ...withLength({ ...clip, id: newId('clip'), startTicks: at, transitionIn: null }, total - offset, rightKeep),
+    ...withLength({ ...clip, id: newId('clip'), startTicks: at, transitionIn: null, keyframes: shiftKeyframes(clip.keyframes, -offset) }, total - offset, rightKeep),
     fadeInTicks: 0,
     videoFadeInTicks: 0,
   });
@@ -720,17 +764,116 @@ export interface ClipPatch {
   fadeOutTicks?: Ticks;
   keepPitch?: boolean;
   denoise?: DenoiseLevel;
+  color?: Partial<ColorAdjust>;
+  lut?: ClipLut | null;
+  lutIntensity?: number;
+  filter?: ClipFilter | null;
+  filterIntensity?: number;
+  chromaKey?: Partial<ChromaKey> | null;
+  mask?: Partial<Mask> | null;
+  canvas?: Partial<ClipCanvas>;
+}
+
+/** Validated colour adjustments (each value clamped to its range, rounded to 1/1000). */
+export function cleanAdjust(base: ColorAdjust, patch: Partial<ColorAdjust>): ColorAdjust {
+  const c = { ...base, ...patch };
+  for (const k of Object.keys(NEUTRAL_ADJUST) as (keyof ColorAdjust)[]) {
+    if (!finite(c[k])) throw new EditError('Colour adjustments must be numbers.');
+    const [lo, hi] = adjustRange(k);
+    c[k] = Math.round(clamp(c[k], lo, hi) * 1000) / 1000;
+  }
+  return c;
+}
+
+function cleanLut(lut: ClipLut | null): ClipLut | null {
+  if (!lut) return null;
+  if (typeof lut.path !== 'string' || !lut.path.trim()) throw new EditError('Choose a .cube LUT file.');
+  return { path: lut.path, name: String(lut.name ?? '').slice(0, 120) || 'LUT', intensity: clamp(finite(lut.intensity) ? lut.intensity : 1, 0, 1) };
+}
+
+function cleanFilter(f: ClipFilter | null): ClipFilter | null {
+  if (!f) return null;
+  if (!filterById(f.id)) throw new EditError('Unknown filter.');
+  return { id: f.id, intensity: Math.round(clamp(finite(f.intensity) ? f.intensity : 1, 0, 1) * 1000) / 1000 };
 }
 
 /** Normalise degrees to [-180, 180). */
 export const normalizeDegrees = (d: number): number => ((((d + 180) % 360) + 360) % 360) - 180;
 
-export function updateClip(doc: ProjectDoc, clipId: string, patch: ClipPatch): ProjectDoc {
+/** Allowed range of each animatable property. */
+export const KEYFRAME_RANGE: Record<KeyframeProp, [number, number]> = {
+  x: [-1, 2],
+  y: [-1, 2],
+  scale: [0.05, 10],
+  rotation: [-MAX_KEYFRAME_ROTATION, MAX_KEYFRAME_ROTATION],
+  opacity: [0, 1],
+  volume: [0, MAX_GAIN],
+};
+
+/** The clip's own (un-animated) value of a property. */
+export function staticValue(clip: Clip, prop: KeyframeProp): number {
+  switch (prop) {
+    case 'x':
+    case 'y':
+    case 'scale':
+    case 'rotation':
+      return clip.transform[prop];
+    case 'opacity':
+      return clip.opacity;
+    case 'volume':
+      return clip.volume;
+  }
+}
+
+/** Value of a property at clip frame `k`: the keyframe curve when animated, else the static value. */
+export function propValueAt(clip: Clip, prop: KeyframeProp, k: number): number {
+  const track = clip.keyframes[prop];
+  return track.length ? keyframeValue(track, k) : staticValue(clip, prop);
+}
+
+const roundProp = (prop: KeyframeProp, v: number): number => {
+  const [lo, hi] = KEYFRAME_RANGE[prop];
+  const c = clamp(v, lo, hi);
+  return prop === 'rotation' ? Math.round(c * 100) / 100 : Math.round(c * 1e6) / 1e6;
+};
+
+const ANIMATED_FIELDS: ReadonlyArray<[KeyframeProp, (p: ClipPatch) => number | undefined]> = [
+  ['x', (p) => p.transform?.x],
+  ['y', (p) => p.transform?.y],
+  ['scale', (p) => p.transform?.scale],
+  ['rotation', (p) => p.transform?.rotation],
+  ['opacity', (p) => p.opacity],
+  ['volume', (p) => p.volume],
+];
+
+/**
+ * Change clip settings. With `at` (clip frame under the playhead), a change to an animated property
+ * sets a keyframe there instead of the static value — the way the inspector and canvas edit animation.
+ */
+export function updateClip(doc: ProjectDoc, clipId: string, patch: ClipPatch, at?: number): ProjectDoc {
   const clip = getClip(doc, clipId);
   const next: Clip = { ...clip };
+  let staticPatch = patch;
+  if (at !== undefined) {
+    let kf = clip.keyframes;
+    const transform = patch.transform ? { ...patch.transform } : undefined;
+    staticPatch = { ...patch, transform };
+    for (const [prop, read] of ANIMATED_FIELDS) {
+      const v = read(patch);
+      if (v === undefined || !clip.keyframes[prop].length) continue;
+      if (!finite(v)) throw new EditError('Values must be numbers.');
+      const existing = clip.keyframes[prop].find((k) => k.t === Math.round(at));
+      kf = { ...kf, [prop]: upsertKeyframe(kf[prop], { t: Math.round(at), v: roundProp(prop, v), ease: existing?.ease ?? 'linear' }) };
+      if (prop === 'opacity') delete staticPatch.opacity;
+      else if (prop === 'volume') delete staticPatch.volume;
+      else delete transform![prop];
+    }
+    next.keyframes = kf;
+  }
+  patch = staticPatch;
   if (patch.transform) {
     const t = { ...clip.transform, ...patch.transform };
-    if (![t.x, t.y, t.scale, t.rotation].every(finite)) throw new EditError('Position, scale and rotation must be numbers.');
+    if (![t.x, t.y, t.scale, t.rotation, t.stretch].every(finite)) throw new EditError('Position, scale and rotation must be numbers.');
     next.transform = {
       x: clamp(t.x, -1, 2),
       y: clamp(t.y, -1, 2),
@@ -738,11 +881,60 @@ export function updateClip(doc: ProjectDoc, clipId: string, patch: ClipPatch): P
       rotation: Math.round(normalizeDegrees(t.rotation) * 100) / 100,
       flipH: !!t.flipH,
       flipV: !!t.flipV,
+      stretch: Math.round(clamp(t.stretch, 0.1, 10) * 1e4) / 1e4,
     };
   }
   if (patch.opacity !== undefined) {
     if (!finite(patch.opacity)) throw new EditError('Opacity must be a number.');
     next.opacity = clamp(patch.opacity, 0, 1);
+  }
+  if (patch.color) next.color = cleanAdjust(clip.color, patch.color);
+  if (patch.lut !== undefined) next.lut = cleanLut(patch.lut);
+  if (patch.lutIntensity !== undefined && next.lut) {
+    if (!finite(patch.lutIntensity)) throw new EditError('Intensity must be a number.');
+    next.lut = { ...next.lut, intensity: Math.round(clamp(patch.lutIntensity, 0, 1) * 1000) / 1000 };
+  }
+  if (patch.filter !== undefined) next.filter = cleanFilter(patch.filter);
+  if (patch.filterIntensity !== undefined && next.filter) next.filter = cleanFilter({ ...next.filter, intensity: patch.filterIntensity });
+  if (patch.canvas) {
+    const cv = { ...clip.canvas, ...patch.canvas };
+    if (!['none', 'color', 'blur'].includes(cv.kind)) throw new EditError('Unknown canvas fill.');
+    if (!HEX.test(cv.color)) throw new EditError('Canvas colour must look like #RRGGBB.');
+    if (![1, 2, 3].includes(cv.blur)) throw new EditError('Unknown blur level.');
+    next.canvas = { kind: cv.kind, color: cv.color.toLowerCase(), blur: cv.blur };
+  }
+  if (patch.chromaKey !== undefined) {
+    if (patch.chromaKey === null) next.chromaKey = null;
+    else {
+      const k = { ...(clip.chromaKey ?? defaultChromaKey()), ...patch.chromaKey };
+      if (!HEX.test(k.color)) throw new EditError('Key colour must look like #RRGGBB.');
+      if (!finite(k.strength) || !finite(k.softness)) throw new EditError('Key strength and softness must be numbers.');
+      next.chromaKey = { color: k.color.toLowerCase(), strength: clamp(k.strength, 0, 1), softness: clamp(k.softness, 0, 1), despill: !!k.despill };
+    }
+  }
+  if (patch.mask !== undefined) {
+    if (patch.mask === null) next.mask = null;
+    else {
+      const shape = patch.mask.shape ?? clip.mask?.shape ?? 'rectangle';
+      if (!MASK_SHAPES.includes(shape)) throw new EditError('Unknown mask shape.');
+      const base = clip.mask && clip.mask.shape === shape ? clip.mask : clip.mask ? { ...clip.mask, shape } : defaultMask(shape);
+      const m = { ...base, ...patch.mask, shape };
+      if (![m.x, m.y, m.width, m.height, m.rotation, m.feather, m.roundness].every(finite)) throw new EditError('Mask values must be numbers.');
+      const text = typeof m.text === 'string' ? m.text.replace(/\s+/g, ' ').slice(0, MAX_MASK_TEXT) : 'TEXT';
+      if (shape === 'text' && !text.trim()) throw new EditError('A text mask needs some text.');
+      next.mask = {
+        shape,
+        text: text || 'TEXT',
+        x: clamp(m.x, -0.5, 1.5),
+        y: clamp(m.y, -0.5, 1.5),
+        width: clamp(m.width, 0.01, 3),
+        height: clamp(m.height, 0.01, 3),
+        rotation: Math.round(normalizeDegrees(m.rotation) * 100) / 100,
+        feather: clamp(m.feather, 0, 1),
+        roundness: clamp(m.roundness, 0, 1),
+        invert: !!m.invert,
+      };
+    }
   }
   if (patch.keepPitch !== undefined) next.keepPitch = !!patch.keepPitch;
   if (patch.denoise !== undefined) {
@@ -786,6 +978,164 @@ export function updateClip(doc: ProjectDoc, clipId: string, patch: ClipPatch): P
   return finalize(replaceClips(doc, [next]));
 }
 
+// ───────────────────────────── keyframes ─────────────────────────────
+
+function checkKeyframeTime(clip: Clip, t: number): number {
+  if (!Number.isInteger(t)) throw new EditError('Keyframes sit on whole frames.');
+  if (t < 0 || t >= clipDuration(clip)) throw new EditError('Move the playhead over the clip to set a keyframe.');
+  return t;
+}
+
+/** Add or replace a keyframe at clip frame `t` (value defaults to what the property shows there). */
+export function setKeyframe(doc: ProjectDoc, clipId: string, prop: KeyframeProp, t: number, value?: number, ease?: KeyframeEase): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  checkKeyframeTime(clip, t);
+  const track = clip.keyframes[prop];
+  const existing = track.find((k) => k.t === t);
+  if (!existing && track.length >= MAX_KEYFRAMES) throw new EditError(`A property can have at most ${MAX_KEYFRAMES} keyframes.`);
+  const v = value ?? propValueAt(clip, prop, t);
+  if (!finite(v)) throw new EditError('Keyframe values must be numbers.');
+  const key = { t, v: roundProp(prop, v), ease: ease ?? existing?.ease ?? 'linear' };
+  return finalize(replaceClips(doc, [{ ...clip, keyframes: { ...clip.keyframes, [prop]: upsertKeyframe(track, key) } }]));
+}
+
+/** Remove the keyframe at `t`. Removing the last one leaves the property at that keyframe's value. */
+export function removeKeyframe(doc: ProjectDoc, clipId: string, prop: KeyframeProp, t: number): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  const track = clip.keyframes[prop];
+  const gone = track.find((k) => k.t === t);
+  if (!gone) return doc;
+  const rest = track.filter((k) => k.t !== t);
+  let next: Clip = { ...clip, keyframes: { ...clip.keyframes, [prop]: rest } };
+  if (!rest.length) next = withStaticValue(next, prop, gone.v);
+  return finalize(replaceClips(doc, [next]));
+}
+
+/** Keyframe button: add a keyframe at `t` with the current value, or remove the one already there. */
+export function toggleKeyframe(doc: ProjectDoc, clipId: string, prop: KeyframeProp, t: number): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  return clip.keyframes[prop].some((k) => k.t === t) ? removeKeyframe(doc, clipId, prop, t) : setKeyframe(doc, clipId, prop, t);
+}
+
+export function setKeyframeEase(doc: ProjectDoc, clipId: string, prop: KeyframeProp, t: number, ease: KeyframeEase): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  if (ease !== 'linear' && ease !== 'smooth') throw new EditError('Unknown keyframe curve.');
+  const track = clip.keyframes[prop];
+  if (!track.some((k) => k.t === t)) throw new EditError('There is no keyframe here.');
+  return finalize(replaceClips(doc, [{ ...clip, keyframes: { ...clip.keyframes, [prop]: track.map((k) => (k.t === t ? { ...k, ease } : k)) } }]));
+}
+
+/** Stop animating a property; it keeps the value it shows at clip frame `at` (default: the first keyframe). */
+export function clearKeyframes(doc: ProjectDoc, clipId: string, prop: KeyframeProp, at?: number): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  const track = clip.keyframes[prop];
+  if (!track.length) return doc;
+  const v = at !== undefined ? keyframeValue(track, at) : track[0].v;
+  return finalize(replaceClips(doc, [withStaticValue({ ...clip, keyframes: { ...clip.keyframes, [prop]: [] } }, prop, v)]));
+}
+
+function withStaticValue(clip: Clip, prop: KeyframeProp, v: number): Clip {
+  switch (prop) {
+    case 'opacity':
+      return { ...clip, opacity: clamp(v, 0, 1) };
+    case 'volume':
+      return { ...clip, volume: clamp(v, 0, MAX_GAIN) };
+    case 'rotation':
+      return { ...clip, transform: { ...clip.transform, rotation: Math.round(normalizeDegrees(v) * 100) / 100 } };
+    case 'scale':
+      return { ...clip, transform: { ...clip.transform, scale: clamp(v, 0.05, 10) } };
+    default:
+      return { ...clip, transform: { ...clip.transform, [prop]: clamp(v, -1, 2) } };
+  }
+}
+
+/** Keyframe times of a clip (any property), sorted and unique — for markers and prev/next navigation. */
+export function keyframeTimes(clip: Clip, props: readonly KeyframeProp[] = ['x', 'y', 'scale', 'rotation', 'opacity', 'volume']): number[] {
+  const set = new Set<number>();
+  for (const p of props) for (const k of clip.keyframes[p]) if (k.t >= 0 && k.t < clipDuration(clip)) set.add(k.t);
+  return [...set].sort((a, b) => a - b);
+}
+
+// ───────────────────────────── looks ─────────────────────────────
+
+const isVisualClip = (doc: ProjectDoc, c: Clip) => !c.audioOnly && getAsset(doc, c.assetId).kind !== 'audio';
+
+/** Copy a clip's colour adjustments and LUT to every other picture clip on its track. */
+export function applyLookToTrack(doc: ProjectDoc, clipId: string): { doc: ProjectDoc; count: number } {
+  const clip = getClip(doc, clipId);
+  const others = trackClips(doc, clip.trackId).filter((c) => c.id !== clipId && isVisualClip(doc, c));
+  if (!others.length) throw new EditError('There are no other picture clips on this track.');
+  const updated = others.map((c) => ({ ...c, color: { ...clip.color }, lut: clip.lut ? { ...clip.lut } : null, filter: clip.filter ? { ...clip.filter } : null }));
+  return { doc: finalize(replaceClips(doc, updated)), count: updated.length };
+}
+
+/** Give every picture clip on the track the same canvas fill (CapCut's "Apply to all"). */
+export function applyBackgroundToTrack(doc: ProjectDoc, clipId: string): { doc: ProjectDoc; count: number } {
+  const clip = getClip(doc, clipId);
+  const others = trackClips(doc, clip.trackId).filter((c) => c.id !== clipId && isVisualClip(doc, c));
+  if (!others.length) throw new EditError('There are no other picture clips on this track.');
+  return { doc: finalize(replaceClips(doc, others.map((c) => ({ ...c, canvas: { ...clip.canvas } })))), count: others.length };
+}
+
+// ───────────────────────────── adjustment layers ─────────────────────────────
+
+export const MAX_ADJUSTMENTS = 200;
+
+/** Add an adjustment layer at `startTicks` (3 s long), optionally carrying a filter. */
+export function addAdjustment(
+  doc: ProjectDoc,
+  startTicks: Ticks,
+  opts: { filter?: ClipFilter | null; color?: Partial<ColorAdjust>; lut?: ClipLut | null; name?: string; lengthTicks?: Ticks } = {},
+): { doc: ProjectDoc; id: string } {
+  if (doc.adjustments.length >= MAX_ADJUSTMENTS) throw new EditError(`A project can have at most ${MAX_ADJUSTMENTS} adjustment layers.`);
+  const start = Math.max(0, Math.round(startTicks));
+  const filter = cleanFilter(opts.filter ?? null);
+  const lut = cleanLut(opts.lut ?? null);
+  const item: AdjustmentItem = {
+    id: newId('adj'),
+    name: (String(opts.name ?? '').trim() || (filter ? filterById(filter.id)!.name : lut ? lut.name : 'Adjustment')).slice(0, 60),
+    startTicks: start,
+    endTicks: start + Math.max(1, Math.round(opts.lengthTicks ?? DEFAULT_TEXT_SEC * doc.project.fps)),
+    filter,
+    color: opts.color ? cleanAdjust(NEUTRAL_ADJUST, opts.color) : { ...NEUTRAL_ADJUST },
+    lut,
+  };
+  return { doc: finalize({ ...doc, adjustments: [...doc.adjustments, item] }), id: item.id };
+}
+
+export interface AdjustmentPatch {
+  name?: string;
+  startTicks?: Ticks;
+  endTicks?: Ticks;
+  filter?: ClipFilter | null;
+  filterIntensity?: number;
+  color?: Partial<ColorAdjust>;
+  lut?: ClipLut | null;
+  lutIntensity?: number;
+}
+
+export function updateAdjustment(doc: ProjectDoc, id: string, patch: AdjustmentPatch): ProjectDoc {
+  const a = doc.adjustments.find((x) => x.id === id);
+  if (!a) throw new EditError('That adjustment layer no longer exists.');
+  const n: AdjustmentItem = { ...a };
+  if (patch.name !== undefined) n.name = String(patch.name).trim().slice(0, 60) || 'Adjustment';
+  if (patch.startTicks !== undefined) n.startTicks = patch.startTicks;
+  if (patch.endTicks !== undefined) n.endTicks = patch.endTicks;
+  validateTiming(n.startTicks, n.endTicks);
+  if (patch.filter !== undefined) n.filter = cleanFilter(patch.filter);
+  if (patch.filterIntensity !== undefined && n.filter) n.filter = cleanFilter({ ...n.filter, intensity: patch.filterIntensity });
+  if (patch.color) n.color = cleanAdjust(a.color, patch.color);
+  if (patch.lut !== undefined) n.lut = cleanLut(patch.lut);
+  if (patch.lutIntensity !== undefined && n.lut) n.lut = cleanLut({ ...n.lut, intensity: patch.lutIntensity });
+  return finalize({ ...doc, adjustments: doc.adjustments.map((x) => (x.id === id ? n : x)) });
+}
+
+export function deleteAdjustments(doc: ProjectDoc, ids: readonly string[]): ProjectDoc {
+  const set = new Set(ids);
+  if (!doc.adjustments.some((a) => set.has(a.id))) return doc;
+  return finalize({ ...doc, adjustments: doc.adjustments.filter((a) => !set.has(a.id)) });
+}
+
 // ───────────────────────────── speed, reverse, freeze ─────────────────────────────
 
 /**
@@ -801,7 +1151,8 @@ export function setSpeed(doc: ProjectDoc, clipId: string, speed: number): Projec
   if (s === clip.speed) return doc;
   // Never reach past the original source range: round the new length down.
   const len = Math.max(1, Math.floor((clip.outTicks - clip.inTicks) / s + 1e-6));
-  const updated = clampFades(withLength({ ...clip, speed: s }, len, clip.reversed ? 'out' : 'in'));
+  // Keyframes follow the content: at twice the speed they come twice as soon.
+  const updated = clampFades(withLength({ ...clip, speed: s, keyframes: scaleKeyframes(clip.keyframes, clip.speed / s) }, len, clip.reversed ? 'out' : 'in'));
   const delta = clipDuration(updated) - clipDuration(clip);
   let working = replaceClips(doc, [updated]);
   const list = trackClips(working, clip.trackId);
@@ -847,9 +1198,22 @@ export function freezeFrame(doc: ProjectDoc, clipId: string, at: Ticks, holdTick
     afterId = r.rightId;
   }
   working = shiftFrom(working, getClip(working, afterId), holdTicks);
+  // The freeze holds the picture as it looks at that frame: animated values are frozen too.
+  const v = (p: KeyframeProp) => propValueAt(clip, p, offset);
   const freeze: Clip = makeClip(
     { id: newId('clip'), trackId: clip.trackId, assetId: clip.assetId, startTicks: at, inTicks: frame, outTicks: frame + 1 },
-    { freezeTicks: holdTicks, transform: { ...clip.transform }, crop: { ...clip.crop }, opacity: clip.opacity },
+    {
+      freezeTicks: holdTicks,
+      transform: { ...clip.transform, x: v('x'), y: v('y'), scale: v('scale'), rotation: Math.round(normalizeDegrees(v('rotation')) * 100) / 100 },
+      crop: { ...clip.crop },
+      opacity: v('opacity'),
+      filter: clip.filter ? { ...clip.filter } : null,
+      color: { ...clip.color },
+      lut: clip.lut ? { ...clip.lut } : null,
+      chromaKey: clip.chromaKey ? { ...clip.chromaKey } : null,
+      mask: clip.mask ? { ...clip.mask } : null,
+      canvas: { ...clip.canvas },
+    },
   );
   return { doc: finalize({ ...working, clips: [...working.clips, freeze] }, [clip.trackId]), freezeId: freeze.id };
 }
@@ -901,6 +1265,7 @@ export function detachAudio(doc: ProjectDoc, clipId: string): { doc: ProjectDoc;
       denoise: clip.denoise,
       audioOnly: true,
       detachedFrom: clip.id,
+      keyframes: { ...emptyKeyframes(), volume: clip.keyframes.volume.map((k) => ({ ...k })) },
     },
   );
   const video: Clip = { ...getClip(working, clipId), audioDetached: true };
@@ -923,7 +1288,16 @@ export function reattachAudio(doc: ProjectDoc, clipId: string): ProjectDoc {
   const restored = clampFades({
     ...video,
     audioDetached: false,
-    ...(src ? { volume: src.volume, muted: src.muted, denoise: src.denoise, fadeInTicks: src.fadeInTicks, fadeOutTicks: src.fadeOutTicks } : {}),
+    ...(src
+      ? {
+          volume: src.volume,
+          muted: src.muted,
+          denoise: src.denoise,
+          fadeInTicks: src.fadeInTicks,
+          fadeOutTicks: src.fadeOutTicks,
+          keyframes: { ...video.keyframes, volume: shiftKeyframes({ ...emptyKeyframes(), volume: src.keyframes.volume }, src.startTicks - video.startTicks).volume },
+        }
+      : {}),
   });
   const removed = new Set(detached.map((c) => c.id));
   const clips = doc.clips.filter((c) => !removed.has(c.id)).map((c) => (c.id === video.id ? restored : c));
@@ -1005,19 +1379,20 @@ export function pasteItems(doc: ProjectDoc, payload: ClipboardPayload, at: Ticks
 }
 
 /** Scale so the cropped source covers the whole canvas ("fill") or fits inside it ("fit"). */
-export function fitClip(doc: ProjectDoc, clipId: string, mode: 'fit' | 'fill'): ProjectDoc {
+export function fitClip(doc: ProjectDoc, clipId: string, mode: 'fit' | 'fill', at?: number): ProjectDoc {
   const clip = getClip(doc, clipId);
   const asset = getAsset(doc, clip.assetId);
   const cw = asset.width * (1 - clip.crop.left - clip.crop.right);
-  const ch = asset.height * (1 - clip.crop.top - clip.crop.bottom);
+  const ch = asset.height * (1 - clip.crop.top - clip.crop.bottom) * clip.transform.stretch;
   const { width: W, height: H } = doc.project;
   let scale = 1;
-  if (mode === 'fill' && cw > 0 && ch > 0) {
-    const contain = Math.min(W / cw, H / ch);
-    const cover = Math.max(W / cw, H / ch);
-    scale = cover / contain;
+  if (cw > 0 && ch > 0) {
+    // Scale 1 fits the unstretched picture; account for the stretch so the result fits / fills exactly.
+    const base = Math.min(W / cw, H / (ch / clip.transform.stretch));
+    const target = mode === 'fill' ? Math.max(W / cw, H / ch) : Math.min(W / cw, H / ch);
+    scale = target / base;
   }
-  return updateClip(doc, clipId, { transform: { x: 0.5, y: 0.5, scale } });
+  return updateClip(doc, clipId, { transform: { x: 0.5, y: 0.5, scale } }, at);
 }
 
 // ───────────────────────────── tracks ─────────────────────────────
@@ -1196,10 +1571,16 @@ export function setCaptionStyle(doc: ProjectDoc, patch: Partial<CaptionStyle>): 
 
 // ─────────────── generic move/trim for text overlays and captions ───────────────
 
-type TimedKind = 'text' | 'caption';
+export type TimedKind = 'text' | 'caption' | 'adjust';
 
-function timedList(doc: ProjectDoc, kind: TimedKind): Array<TextOverlay | CaptionCue> {
-  return kind === 'text' ? doc.textOverlays : doc.captions;
+function timedList(doc: ProjectDoc, kind: TimedKind): Array<TextOverlay | CaptionCue | AdjustmentItem> {
+  return kind === 'text' ? doc.textOverlays : kind === 'caption' ? doc.captions : doc.adjustments;
+}
+
+function setTimed(doc: ProjectDoc, kind: TimedKind, id: string, startTicks: Ticks, endTicks: Ticks): ProjectDoc {
+  if (kind === 'text') return updateText(doc, id, { startTicks, endTicks });
+  if (kind === 'caption') return updateCue(doc, id, { startTicks, endTicks });
+  return updateAdjustment(doc, id, { startTicks, endTicks });
 }
 
 export function moveTimed(doc: ProjectDoc, kind: TimedKind, id: string, newStart: Ticks): ProjectDoc {
@@ -1208,9 +1589,7 @@ export function moveTimed(doc: ProjectDoc, kind: TimedKind, id: string, newStart
   const start = Math.max(0, Math.round(newStart));
   if (start === item.startTicks) return doc;
   const len = item.endTicks - item.startTicks;
-  return kind === 'text'
-    ? updateText(doc, id, { startTicks: start, endTicks: start + len })
-    : updateCue(doc, id, { startTicks: start, endTicks: start + len });
+  return setTimed(doc, kind, id, start, start + len);
 }
 
 export function trimTimed(doc: ProjectDoc, kind: TimedKind, id: string, edge: 'start' | 'end', t: Ticks): ProjectDoc {
@@ -1220,7 +1599,7 @@ export function trimTimed(doc: ProjectDoc, kind: TimedKind, id: string, edge: 's
   const start = edge === 'start' ? Math.min(v, item.endTicks - 1) : item.startTicks;
   const end = edge === 'end' ? Math.max(v, item.startTicks + 1) : item.endTicks;
   if (start === item.startTicks && end === item.endTicks) return doc;
-  return kind === 'text' ? updateText(doc, id, { startTicks: start, endTicks: end }) : updateCue(doc, id, { startTicks: start, endTicks: end });
+  return setTimed(doc, kind, id, start, end);
 }
 
 // ───────────────────────────── project ─────────────────────────────

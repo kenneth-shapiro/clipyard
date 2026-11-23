@@ -15,20 +15,10 @@ import {
   restoreRecovery,
   useEditor,
 } from '../state/store';
+import { AspectPicker } from './AspectPicker';
 import { Segmented } from './fields';
 import { IconFolder, IconSparkle, IconWarning } from './icons';
 import { LogoMark } from './Logo';
-
-const ASPECTS: Array<{ value: AspectPreset; label: string; hint: string }> = [
-  { value: '9:16', label: 'Vertical 9:16', hint: 'Reels, Shorts, stories' },
-  { value: '16:9', label: 'Landscape 16:9', hint: 'YouTube, desktop' },
-  { value: '1:1', label: 'Square 1:1', hint: 'Feeds' },
-];
-
-function AspectShape({ aspect }: { aspect: AspectPreset }) {
-  const [w, h] = aspect === '9:16' ? [18, 32] : aspect === '16:9' ? [32, 18] : [26, 26];
-  return <span className="aspect-shape" style={{ width: w, height: h }} aria-hidden="true" />;
-}
 
 export function Welcome() {
   const ffmpeg = useEditor((s) => s.ffmpeg);
@@ -112,17 +102,10 @@ export function Welcome() {
                 </p>
               )}
             </div>
-            <fieldset className="aspect-picker">
-              <legend>Canvas</legend>
-              {ASPECTS.map((a) => (
-                <label key={a.value} className={`aspect-option${aspect === a.value ? ' on' : ''}`}>
-                  <input type="radio" name="aspect" value={a.value} checked={aspect === a.value} onChange={() => setAspect(a.value)} />
-                  <AspectShape aspect={a.value} />
-                  <span className="aspect-label">{a.label}</span>
-                  <span className="aspect-hint">{a.hint}</span>
-                </label>
-              ))}
-            </fieldset>
+            <div className="field">
+              <span className="field-label">Canvas</span>
+              <AspectPicker value={aspect} onChange={setAspect} />
+            </div>
             <div className="two-col">
               <Segmented<ResolutionPreset>
                 label="Resolution"

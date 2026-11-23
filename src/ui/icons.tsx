@@ -227,6 +227,99 @@ export const IconHome = (p: P) => (
     <path d="M4 11 12 4l8 7M6 9.5V20h12V9.5" />
   </Svg>
 );
+export const IconTransition = (p: P) => (
+  <Svg {...p}>
+    <rect x="3" y="6" width="10" height="12" rx="1.5" />
+    <path d="M13 6h6.5A1.5 1.5 0 0 1 21 7.5v9a1.5 1.5 0 0 1-1.5 1.5H13" strokeDasharray="2 2" />
+    <path d="m15 12 3 0M16.5 10.5 18 12l-1.5 1.5" />
+  </Svg>
+);
+export const IconFilter = (p: P) => (
+  <Svg {...p}>
+    <circle cx="9" cy="9.5" r="5" />
+    <circle cx="15" cy="9.5" r="5" />
+    <circle cx="12" cy="14.5" r="5" />
+  </Svg>
+);
+export const IconAdjust = (p: P) => (
+  <Svg {...p}>
+    <path d="M5 4v16M12 4v16M19 4v16" />
+    <rect x="3" y="13" width="4" height="3" rx="1" fill="currentColor" />
+    <rect x="10" y="7" width="4" height="3" rx="1" fill="currentColor" />
+    <rect x="17" y="11" width="4" height="3" rx="1" fill="currentColor" />
+  </Svg>
+);
+export const IconReset = (p: P) => (
+  <Svg {...p}>
+    <path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3" />
+    <path d="M4 4.5v3.7h3.7" />
+  </Svg>
+);
+export const IconRotate = (p: P) => (
+  <Svg {...p}>
+    <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" />
+    <path d="M20 4.5v3.7h-3.7" />
+  </Svg>
+);
+export const IconRuler = (p: P) => (
+  <Svg {...p}>
+    <path d="M3 8h18v8H3z" />
+    <path d="M7 8v3M11 8v4M15 8v3M19 8v4" />
+  </Svg>
+);
+export const IconSafeZone = (p: P) => (
+  <Svg {...p}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <rect x="6.5" y="7.5" width="11" height="9" rx="1" strokeDasharray="2 2" />
+  </Svg>
+);
+export const IconDiamond = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 4.5 19.5 12 12 19.5 4.5 12z" />
+  </Svg>
+);
+export const IconAlignLeft = (p: P) => (
+  <Svg {...p}>
+    <path d="M4 4v16" />
+    <rect x="7" y="7" width="12" height="4" rx="1" />
+    <rect x="7" y="13" width="7" height="4" rx="1" />
+  </Svg>
+);
+export const IconAlignHCenter = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 3v18" />
+    <rect x="5" y="7" width="14" height="4" rx="1" />
+    <rect x="7.5" y="13" width="9" height="4" rx="1" />
+  </Svg>
+);
+export const IconAlignRight = (p: P) => (
+  <Svg {...p}>
+    <path d="M20 4v16" />
+    <rect x="5" y="7" width="12" height="4" rx="1" />
+    <rect x="10" y="13" width="7" height="4" rx="1" />
+  </Svg>
+);
+export const IconAlignTop = (p: P) => (
+  <Svg {...p}>
+    <path d="M4 4h16" />
+    <rect x="7" y="7" width="4" height="12" rx="1" />
+    <rect x="13" y="7" width="4" height="7" rx="1" />
+  </Svg>
+);
+export const IconAlignVCenter = (p: P) => (
+  <Svg {...p}>
+    <path d="M3 12h18" />
+    <rect x="7" y="5" width="4" height="14" rx="1" />
+    <rect x="13" y="7.5" width="4" height="9" rx="1" />
+  </Svg>
+);
+export const IconAlignBottom = (p: P) => (
+  <Svg {...p}>
+    <path d="M4 20h16" />
+    <rect x="7" y="5" width="4" height="12" rx="1" />
+    <rect x="13" y="10" width="4" height="7" rx="1" />
+  </Svg>
+);
 export const IconSparkle = (p: P) => (
   <Svg {...p}>
     <path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6" />

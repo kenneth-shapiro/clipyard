@@ -1,37 +1,91 @@
-import { useRef, useState, type KeyboardEvent, type PointerEvent as RPointerEvent } from 'react';
+import { useEffect, useState, type KeyboardEvent, type ReactNode, type PointerEvent as RPointerEvent } from 'react';
+import { FILTERS, filterById, NEUTRAL_ADJUST } from '../model/look';
 import * as ops from '../model/ops';
 import { describeCue } from '../model/srt';
 import { formatSeconds, formatTimecode } from '../model/ticks';
-import type { Asset } from '../model/types';
+import type { Asset, ClipFilter, ProjectDoc, TransitionDirection, TransitionKind } from '../model/types';
 import { backend } from '../platform/backend';
 import {
   addAssetToTimeline,
   addCaptionAtPlayhead,
   addTextAtPlayhead,
   apply,
+  applyFilterToClip,
+  applyLook,
+  applyTransitionNearPlayhead,
+  applyTransitionToClip,
   cancelProxy,
+  deletePreset,
   docOf,
   exportSrt,
+  forgetLut,
   importDialog,
   importSrtDialog,
+  knownLuts,
+  loadLutTable,
+  lookTarget,
+  lutTables,
+  pickLut,
   relink,
   removeAssetConfirmed,
   seek,
   select,
   startProxy,
   store,
+  toast,
   useEditor,
   type AssetStatus,
+  type LeftTab,
+  type PanelDrag,
+  type Selection,
 } from '../state/store';
 import { ColorField, SliderField, Toggle } from './fields';
-import { IconCaptions, IconFilm, IconImage, IconImport, IconLink, IconMusic, IconPlus, IconText, IconTrash, IconWarning } from './icons';
+import {
+  IconAdjust,
+  IconCaptions,
+  IconClose,
+  IconFilm,
+  IconFilter,
+  IconImage,
+  IconImport,
+  IconLink,
+  IconMusic,
+  IconPlus,
+  IconText,
+  IconTransition,
+  IconTrash,
+  IconWarning,
+} from './icons';
+import { lookThumb } from './lookThumb';
+
+/** Start a pointer drag from the left panel onto the timeline (after 6 px of movement). */
+export function startPanelDrag(e: RPointerEvent, payload: Omit<PanelDrag, 'x' | 'y'>) {
+  if (e.button !== 0) return;
+  if ((e.target as HTMLElement).closest('.no-drag')) return;
+  const sx = e.clientX;
+  const sy = e.clientY;
+  let started = false;
+  const move = (ev: PointerEvent) => {
+    if (!started && Math.hypot(ev.clientX - sx, ev.clientY - sy) > 6) started = true;
+    if (started) store.set({ binDrag: { ...payload, x: ev.clientX, y: ev.clientY } });
+  };
+  const up = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+}
 
 export function LeftPanel() {
   const tab = useEditor((s) => s.leftTab);
-  const tabs: Array<{ id: 'media' | 'text' | 'captions'; label: string; icon: JSX.Element }> = [
-    { id: 'media', label: 'Media', icon: <IconFilm size={16} /> },
-    { id: 'text', label: 'Text', icon: <IconText size={16} /> },
-    { id: 'captions', label: 'Captions', icon: <IconCaptions size={16} /> },
+  const tabs: Array<{ id: LeftTab; label: string; icon: JSX.Element }> = [
+    { id: 'media', label: 'Media', icon: <IconFilm size={17} /> },
+    { id: 'text', label: 'Text', icon: <IconText size={17} /> },
+    { id: 'captions', label: 'Captions', icon: <IconCaptions size={17} /> },
+    { id: 'transitions', label: 'Transitions', icon: <IconTransition size={17} /> },
+    { id: 'filters', label: 'Filters', icon: <IconFilter size={17} /> },
+    { id: 'adjustment', label: 'Adjustment', icon: <IconAdjust size={17} /> },
   ];
   const onKey = (e: KeyboardEvent) => {
     const i = tabs.findIndex((t) => t.id === tab);
@@ -40,7 +94,7 @@ export function LeftPanel() {
   };
   return (
     <aside className="left-panel panel" aria-label="Library">
-      <div className="tabs" role="tablist" aria-label="Library sections" onKeyDown={onKey}>
+      <div className="tabs stacked" role="tablist" aria-label="Library sections" onKeyDown={onKey}>
         {tabs.map((t) => (
           <button
             key={t.id}
@@ -51,9 +105,10 @@ export function LeftPanel() {
             tabIndex={tab === t.id ? 0 : -1}
             className={tab === t.id ? 'on' : ''}
             onClick={() => store.set({ leftTab: t.id })}
+            title={t.label}
           >
             {t.icon}
-            {t.label}
+            <span className="tab-label">{t.label}</span>
           </button>
         ))}
       </div>
@@ -61,6 +116,9 @@ export function LeftPanel() {
         {tab === 'media' && <MediaBin />}
         {tab === 'text' && <TextPanel />}
         {tab === 'captions' && <CaptionsPanel />}
+        {tab === 'transitions' && <TransitionsPanel />}
+        {tab === 'filters' && <FiltersPanel />}
+        {tab === 'adjustment' && <AdjustmentPanel />}
       </div>
     </aside>
   );
@@ -117,27 +175,12 @@ function MediaBin() {
 }
 
 function AssetRow({ asset, status, fps, used }: { asset: Asset; status: AssetStatus | undefined; fps: number; used: number }) {
-  const drag = useRef<{ x: number; y: number; started: boolean } | null>(null);
   // A thumbnail that fails to load falls back to the kind icon instead of a broken image.
   const [brokenThumb, setBrokenThumb] = useState<string | null>(null);
   const offline = !!status?.offline;
   const onPointerDown = (e: RPointerEvent) => {
-    if (e.button !== 0 || offline) return;
-    if ((e.target as HTMLElement).closest('button')) return;
-    drag.current = { x: e.clientX, y: e.clientY, started: false };
-    const move = (ev: PointerEvent) => {
-      const d = drag.current;
-      if (!d) return;
-      if (!d.started && Math.hypot(ev.clientX - d.x, ev.clientY - d.y) > 6) d.started = true;
-      if (d.started) store.set({ binDrag: { assetId: asset.id, name: asset.name, x: ev.clientX, y: ev.clientY } });
-    };
-    const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-      drag.current = null;
-    };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
+    if (offline || (e.target as HTMLElement).closest('button')) return;
+    startPanelDrag(e, { kind: 'asset', id: asset.id, name: asset.name });
   };
   const meta =
     asset.kind === 'image'
@@ -323,6 +366,289 @@ function CaptionsPanel() {
         </>
       )}
       <p className="panel-hint">Tip: select a caption, then edit its wording and timing in the inspector or drag its edges on the timeline.</p>
+    </div>
+  );
+}
+
+// ───────────────────────────── galleries ─────────────────────────────
+
+/** One gallery item: click (or Enter) applies it, dragging puts it on the timeline. */
+function GalleryTile({
+  name,
+  label,
+  thumb,
+  on = false,
+  badge,
+  drag,
+  onApply,
+  onRemove,
+  removeLabel,
+}: {
+  /** What clicking does, for screen readers and the tooltip. */
+  name: string;
+  label: string;
+  thumb: ReactNode;
+  on?: boolean;
+  badge?: string;
+  drag: Omit<PanelDrag, 'x' | 'y'>;
+  onApply: () => void;
+  onRemove?: () => void;
+  removeLabel?: string;
+}) {
+  return (
+    <li className={`tile${on ? ' on' : ''}`} onPointerDown={(e) => startPanelDrag(e, drag)}>
+      <button className="tile-main" onClick={onApply} aria-label={name} aria-pressed={on} title={name}>
+        <span className="tile-thumb" aria-hidden="true">
+          {thumb}
+          {badge && <span className="tile-badge">{badge}</span>}
+          <span className="tile-add">
+            <IconPlus size={12} />
+          </span>
+        </span>
+        <span className="tile-name">{label}</span>
+      </button>
+      {onRemove && (
+        <button className="tile-remove no-drag" onClick={onRemove} aria-label={removeLabel} title={removeLabel}>
+          <IconClose size={11} />
+        </button>
+      )}
+    </li>
+  );
+}
+
+function ThumbImage({ src }: { src: string }) {
+  return src ? <img src={src} alt="" draggable={false} /> : <span className="tile-icon" />;
+}
+
+function targetName(doc: ProjectDoc, t: Selection | null): string {
+  if (!t) return 'a new adjustment layer at the playhead';
+  if (t.kind === 'adjust') return `the adjustment layer “${doc.adjustments.find((a) => a.id === t.id)?.name ?? ''}”`;
+  const c = doc.clips.find((x) => x.id === t.id);
+  return `the clip “${doc.assets.find((a) => a.id === c?.assetId)?.name ?? 'clip'}”`;
+}
+
+/** Says where a click in the Filters or Adjustment panel will go. */
+function TargetLine({ doc, target }: { doc: ProjectDoc; target: Selection | null }) {
+  return (
+    <p className="target-line">
+      Click to apply to <strong>{targetName(doc, target)}</strong>, or drag onto a clip or an empty spot on the timeline.
+    </p>
+  );
+}
+
+function lookOf(doc: ProjectDoc, t: Selection | null) {
+  if (!t) return null;
+  return t.kind === 'clip' ? (doc.clips.find((c) => c.id === t.id) ?? null) : (doc.adjustments.find((a) => a.id === t.id) ?? null);
+}
+
+const TRANSITION_NAME: Record<TransitionKind, string> = {
+  crossfade: 'Dissolve',
+  dipBlack: 'Dip to black',
+  dipWhite: 'Dip to white',
+  slide: 'Slide',
+  push: 'Push',
+  wipe: 'Wipe',
+};
+const DIRECTION_ARROW: Record<TransitionDirection, string> = { left: '←', right: '→', up: '↑', down: '↓' };
+
+interface TransitionItem {
+  kind: TransitionKind;
+  direction: TransitionDirection;
+  name: string;
+}
+const TRANSITION_GROUPS: ReadonlyArray<{ title: string; items: TransitionItem[] }> = [
+  { title: 'Basic', items: (['crossfade', 'dipBlack', 'dipWhite'] as const).map((kind) => ({ kind, direction: 'left' as const, name: TRANSITION_NAME[kind] })) },
+  ...(['slide', 'push', 'wipe'] as const).map((kind) => ({
+    title: TRANSITION_NAME[kind],
+    items: ops.TRANSITION_DIRECTIONS.map((direction) => ({ kind, direction, name: `${TRANSITION_NAME[kind]} ${direction}` })),
+  })),
+];
+
+/** A tiny looping demo of a transition from picture A to picture B (plays on hover). */
+function TransitionThumb({ kind, direction }: { kind: TransitionKind; direction: TransitionDirection }) {
+  return (
+    <span className={`tr-thumb tr-${kind} dir-${direction}`}>
+      <span className="tr-a">A</span>
+      <span className="tr-b">B</span>
+      {(kind === 'dipBlack' || kind === 'dipWhite') && <span className="tr-dip" />}
+    </span>
+  );
+}
+
+function TransitionsPanel() {
+  const doc = useEditor(docOf)!;
+  const sel = useEditor((s) => s.selection);
+  const selClip = sel?.kind === 'transition' ? doc.clips.find((c) => c.id === sel.id) : undefined;
+  const current = selClip?.transitionIn ?? null;
+  const applyItem = (it: TransitionItem) => (selClip ? applyTransitionToClip(selClip.id, it.kind, it.direction) : applyTransitionNearPlayhead(it.kind, it.direction));
+  return (
+    <div className="gallery-panel">
+      <p className="target-line">
+        {current ? (
+          <>
+            Click to change the <strong>selected transition</strong>, or drag onto another cut.
+          </>
+        ) : (
+          <>
+            Click to add to the <strong>cut nearest the playhead</strong>, or drag onto a cut where two clips meet.
+          </>
+        )}
+      </p>
+      {TRANSITION_GROUPS.map((g) => (
+        <section key={g.title} className="gallery-group" aria-label={`${g.title} transitions`}>
+          <h3 className="gallery-title">{g.title}</h3>
+          <ul className="gallery">
+            {g.items.map((it) => (
+              <GalleryTile
+                key={`${it.kind}-${it.direction}`}
+                name={`${current ? 'Change to' : 'Add'} ${it.name}`}
+                label={ops.transitionHasDirection(it.kind) ? `${TRANSITION_NAME[it.kind]} ${DIRECTION_ARROW[it.direction]}` : it.name}
+                thumb={<TransitionThumb kind={it.kind} direction={it.direction} />}
+                on={!!current && current.kind === it.kind && (!ops.transitionHasDirection(it.kind) || current.direction === it.direction)}
+                drag={{ kind: 'transition', id: it.kind, direction: it.direction, name: it.name }}
+                onApply={() => applyItem(it)}
+              />
+            ))}
+          </ul>
+        </section>
+      ))}
+      <p className="panel-hint">Select a transition's ⧓ marker on the timeline to change its length.</p>
+    </div>
+  );
+}
+
+function FiltersPanel() {
+  const doc = useEditor(docOf)!;
+  useEditor((s) => s.selection);
+  const target = lookTarget();
+  const current = lookOf(doc, target)?.filter ?? null;
+  const remove = () => {
+    if (!target) return;
+    if (target.kind === 'clip') applyFilterToClip(target.id, null);
+    else apply('Remove filter', (d) => ops.updateAdjustment(d, target.id, { filter: null }));
+  };
+  return (
+    <div className="gallery-panel">
+      <TargetLine doc={doc} target={target} />
+      {current && (
+        <div className="current-look">
+          <span>
+            Now: <strong>{filterById(current.id)?.name}</strong> at {Math.round(current.intensity * 100)}%
+          </span>
+          <button className="link-btn" onClick={remove}>
+            Remove
+          </button>
+        </div>
+      )}
+      <ul className="gallery" aria-label="Filters">
+        {FILTERS.map((f) => (
+          <GalleryTile
+            key={f.id}
+            name={`Apply the ${f.name} filter`}
+            label={f.name}
+            thumb={<ThumbImage src={lookThumb(NEUTRAL_ADJUST, { id: f.id, intensity: 1 } satisfies ClipFilter)} />}
+            on={current?.id === f.id}
+            drag={{ kind: 'filter', id: f.id, name: f.name }}
+            onApply={() => applyLook(target, { filter: f.id })}
+          />
+        ))}
+      </ul>
+      <p className="panel-hint">Set a filter's strength in the Adjust tab. Filters are built from Clipyard's own adjustments, so the export looks exactly like the preview.</p>
+    </div>
+  );
+}
+
+function AdjustmentPanel() {
+  const doc = useEditor(docOf)!;
+  useEditor((s) => s.selection);
+  const presets = useEditor((s) => s.presets);
+  const library = useEditor((s) => s.lutLibrary);
+  const lutStatus = useEditor((s) => s.lutStatus);
+  const target = lookTarget();
+  const currentLut = lookOf(doc, target)?.lut ?? null;
+  const luts = knownLuts();
+  // Load library LUTs (for their thumbnails) the first time the panel shows them.
+  useEffect(() => {
+    for (const l of luts) if (!lutStatus[l.path]) void loadLutTable(l.path);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [luts.map((l) => l.path).join('|')]);
+  const importLut = async () => {
+    const l = await pickLut();
+    if (l) toast('success', `Added “${l.name}” to your LUTs. Click it to apply.`);
+  };
+  const inLibrary = new Set(library.map((l) => l.path));
+  return (
+    <div className="gallery-panel">
+      <TargetLine doc={doc} target={target} />
+      <section className="gallery-group" aria-label="Custom adjustment">
+        <h3 className="gallery-title">Custom</h3>
+        <ul className="gallery">
+          <GalleryTile
+            name="Add an adjustment layer at the playhead"
+            label="Custom adjustment"
+            thumb={
+              <span className="tile-icon">
+                <IconAdjust size={26} />
+              </span>
+            }
+            drag={{ kind: 'adjustment', id: 'custom', name: 'Adjustment layer' }}
+            onApply={() => applyLook(null, { custom: true })}
+          />
+        </ul>
+      </section>
+      <section className="gallery-group" aria-label="My presets">
+        <h3 className="gallery-title">My presets</h3>
+        {presets.length === 0 ? (
+          <p className="panel-hint">Make a look in a clip's Adjust tab, then choose “Save as preset” to keep it here for every project.</p>
+        ) : (
+          <ul className="gallery">
+            {presets.map((p) => (
+              <GalleryTile
+                key={p.id}
+                name={`Apply the preset ${p.name}`}
+                label={p.name}
+                thumb={<ThumbImage src={lookThumb(p.color, p.filter, p.lut && lutTables.has(p.lut.path) ? { path: p.lut.path, table: lutTables.get(p.lut.path)! } : null)} />}
+                badge={p.lut ? 'LUT' : undefined}
+                drag={{ kind: 'preset', id: p.id, name: p.name }}
+                onApply={() => applyLook(target, { preset: p.id })}
+                onRemove={() => deletePreset(p.id)}
+                removeLabel={`Delete the preset ${p.name}`}
+              />
+            ))}
+          </ul>
+        )}
+      </section>
+      <section className="gallery-group" aria-label="LUTs">
+        <div className="gallery-head">
+          <h3 className="gallery-title">LUTs</h3>
+          <button className="btn small" onClick={() => void importLut()}>
+            <IconImport size={14} /> Import .cube
+          </button>
+        </div>
+        {luts.length === 0 ? (
+          <p className="panel-hint">Import a .cube LUT to grade with it. Imported LUTs stay here for every project.</p>
+        ) : (
+          <ul className="gallery">
+            {luts.map((l) => {
+              const table = lutTables.get(l.path);
+              const failed = lutStatus[l.path]?.state === 'failed';
+              return (
+                <GalleryTile
+                  key={l.path}
+                  name={failed ? `${l.name} could not be read` : `Apply the LUT ${l.name}`}
+                  label={l.name}
+                  thumb={table ? <ThumbImage src={lookThumb(NEUTRAL_ADJUST, null, { path: l.path, table })} /> : <span className={`tile-icon lut${failed ? ' failed' : ''}`}>{failed ? '!' : 'LUT'}</span>}
+                  on={currentLut?.path === l.path}
+                  drag={{ kind: 'lut', id: l.path, name: l.name }}
+                  onApply={() => (failed ? toast('error', lutStatus[l.path]?.error ?? 'That LUT file could not be read.') : applyLook(target, { lut: l }))}
+                  onRemove={inLibrary.has(l.path) ? () => forgetLut(l.path) : undefined}
+                  removeLabel={`Remove ${l.name} from your LUTs`}
+                />
+              );
+            })}
+          </ul>
+        )}
+      </section>
     </div>
   );
 }

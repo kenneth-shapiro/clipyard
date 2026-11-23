@@ -6,6 +6,7 @@
 import {
   audioGain,
   isActive,
+  layerGeom,
   layerOffset,
   overlayPos,
   sourceTimeSec,
@@ -13,8 +14,11 @@ import {
   wipeCut,
   type AudioLayer,
   type Composition,
+  type FrameGeom,
   type VideoLayer,
 } from '../model/composition';
+import { EffectsRenderer, type LutTable } from './effectsGL';
+import { drawMask, maskKey } from './maskRaster';
 import { drawText, layoutText, type TextLayout } from './textRaster';
 
 export interface PreviewSource {
@@ -84,6 +88,12 @@ function audioContext(): AudioContext | null {
 
 const clampRate = (r: number): number => Math.min(MAX_RATE, Math.max(MIN_RATE, r));
 
+function naturalSize(el: HTMLMediaElement | HTMLImageElement): { w: number; h: number } | null {
+  if (el instanceof HTMLImageElement) return el.complete && el.naturalWidth ? { w: el.naturalWidth, h: el.naturalHeight } : null;
+  if (el instanceof HTMLVideoElement) return el.readyState >= 2 ? { w: el.videoWidth, h: el.videoHeight } : null;
+  return null;
+}
+
 export class PreviewEngine {
   private ctx: CanvasRenderingContext2D;
   private comp: Composition | null = null;
@@ -102,6 +112,12 @@ export class PreviewEngine {
   private stats: PreviewStats = { maxDriftSec: 0, p95DriftSec: 0, samples: 0, playedFrames: 0, playedWallSec: 0 };
   private driftSamples: number[] = [];
   private onError: (msg: string) => void;
+  /** GPU effects pass; null when WebGL2 is unavailable (effects then preview untouched). */
+  private fx: EffectsRenderer | null | undefined;
+  private luts = new Map<string, LutTable>();
+  private masks = new Map<string, HTMLCanvasElement>();
+  private fillA = document.createElement('canvas');
+  private fillB = document.createElement('canvas');
   onFrame: (frame: number) => void = () => {};
   onPlayState: (playing: boolean) => void = () => {};
 
@@ -146,6 +162,12 @@ export class PreviewEngine {
     this.draw();
   }
 
+  /** LUT tables by file path (loaded by the store); clips whose LUT isn't loaded preview without it. */
+  setLuts(luts: Map<string, LutTable>): void {
+    this.luts = luts;
+    this.draw();
+  }
+
   setComposition(comp: Composition, sources: Map<string, PreviewSource>): void {
     const sizeChanged = !this.comp || this.comp.width !== comp.width || this.comp.height !== comp.height;
     this.comp = comp;
@@ -181,7 +203,8 @@ export class PreviewEngine {
     const out: MediaLayer[] = [];
     const claimed = new Set<string>();
     for (const l of this.comp.video) {
-      if (l.kind !== 'video') continue;
+      // A blurred background shares its clip's element.
+      if (l.kind !== 'video' || l.fillOf) continue;
       const a = audioByClip.get(l.clipId) ?? null;
       const carries = a && !this.hasDenoised(a) ? a : null;
       if (carries) claimed.add(carries.clipId);
@@ -542,9 +565,22 @@ export class PreviewEngine {
         ctx.globalAlpha = 1;
         continue;
       }
+      if (layer.kind === 'color') {
+        // A clip's canvas colour: placed, faded and wiped exactly like its clip.
+        const { g, ox, oy, wipe } = this.placement(layer, f);
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        if (wipe?.axis === 'x') ctx.rect(wipe.keep === 'start' ? ox : ox + wipe.cut, oy, wipe.keep === 'start' ? wipe.cut : g.boxW - wipe.cut, g.boxH);
+        else if (wipe) ctx.rect(ox, wipe.keep === 'start' ? oy : oy + wipe.cut, g.boxW, wipe.keep === 'start' ? wipe.cut : g.boxH - wipe.cut);
+        else ctx.rect(ox, oy, g.boxW, g.boxH);
+        ctx.fillStyle = layer.color ?? '#000000';
+        ctx.fill();
+        ctx.restore();
+        continue;
+      }
       const src = this.sources.get(layer.assetId);
-      const key = layer.kind === 'image' ? this.keyFor('i', layer.assetId) : this.keyFor('v', layer.clipId);
-      const entry = this.entries.get(key);
+      const entry = this.entryFor(layer);
       if (!src || src.offline || !src.url) {
         this.placeholder(layer, src?.name ?? 'Media', 'Media offline — relink to preview');
         continue;
@@ -561,52 +597,87 @@ export class PreviewEngine {
         this.placeholder(layer, src.name, "Can't preview this file");
         continue;
       }
-      const el = entry.el;
-      let natW = 0;
-      let natH = 0;
-      if (el instanceof HTMLImageElement) {
-        if (!el.complete || !el.naturalWidth) continue;
-        natW = el.naturalWidth;
-        natH = el.naturalHeight;
-      } else if (el instanceof HTMLVideoElement) {
-        if (el.readyState < 2) continue;
-        natW = el.videoWidth;
-        natH = el.videoHeight;
-      } else continue;
+      const el = entry.el as HTMLVideoElement | HTMLImageElement;
+      const nat = naturalSize(el);
+      if (!nat) continue;
       // Crop is in source pixels; proxies are smaller, so scale the crop to the element's pixels.
-      const kx = natW / Math.max(1, src.width);
-      const ky = natH / Math.max(1, src.height);
-      const r = layer.rect;
-      const { dx, dy } = layerOffset(layer, f, W, H);
-      const wipe = wipeCut(layer, f, W, H);
-      // Mirror the FFmpeg graph: a wipe crops a doubled (padded) frame, which shifts where it is placed.
-      let adjX = 0;
-      let adjY = 0;
-      if (wipe) {
-        if (wipe.axis === 'x') adjX = wipe.keep === 'start' ? wipe.cut - r.w : wipe.cut;
-        else adjY = wipe.keep === 'start' ? wipe.cut - r.h : wipe.cut;
-      }
-      const ox = overlayPos(r.x + dx + adjX) - adjX;
-      const oy = overlayPos(r.y + dy + adjY) - adjY;
+      const kx = nat.w / Math.max(1, src.width);
+      const ky = nat.h / Math.max(1, src.height);
+      const crop = { x: layer.crop.x * kx, y: layer.crop.y * ky, w: layer.crop.w * kx, h: layer.crop.h * ky };
+      const pl = this.placement(layer, f);
+      const { g, ox, oy, wipe } = pl;
       ctx.save();
       ctx.globalAlpha = alpha;
       if (wipe) {
+        // The export crops a doubled (padded) frame in the processed box; the visible part, in canvas pixels:
         ctx.beginPath();
         if (wipe.axis === 'x') {
-          if (wipe.keep === 'start') ctx.rect(ox, oy, wipe.cut, r.h);
-          else ctx.rect(ox + wipe.cut, oy, r.w - wipe.cut, r.h);
-        } else if (wipe.keep === 'start') ctx.rect(ox, oy, r.w, wipe.cut);
-        else ctx.rect(ox, oy + wipe.cut, r.w, r.h - wipe.cut);
+          if (wipe.keep === 'start') ctx.rect(ox, oy, wipe.cut * g.rx, g.boxH);
+          else ctx.rect(ox + wipe.cut * g.rx, oy, (g.procW - wipe.cut) * g.rx, g.boxH);
+        } else if (wipe.keep === 'start') ctx.rect(ox, oy, g.boxW, wipe.cut * g.ry);
+        else ctx.rect(ox, oy + wipe.cut * g.ry, g.boxW, (g.procH - wipe.cut) * g.ry);
         ctx.clip();
       }
-      ctx.translate(ox + r.w / 2, oy + r.h / 2);
-      if (layer.rotation) ctx.rotate((layer.rotation * Math.PI) / 180);
-      if (layer.flipH || layer.flipV) ctx.scale(layer.flipH ? -1 : 1, layer.flipV ? -1 : 1);
+      ctx.translate(ox + g.boxW / 2, oy + g.boxH / 2);
+      if (g.rotation) ctx.rotate((g.rotation * Math.PI) / 180);
       try {
-        ctx.drawImage(el, layer.crop.x * kx, layer.crop.y * ky, layer.crop.w * kx, layer.crop.h * ky, -layer.size.w / 2, -layer.size.h / 2, layer.size.w, layer.size.h);
+        if (layer.blurFill) {
+          if (layer.flipH || layer.flipV) ctx.scale(layer.flipH ? -1 : 1, layer.flipV ? -1 : 1);
+          this.drawBlurFill(ctx, el, crop, layer, g);
+        } else if (layer.effects && this.effects()) {
+          const s = this.canvas.width / comp.width;
+          const m = layer.effects.mask;
+          const out = this.fx!.render({
+            source: el,
+            crop,
+            srcW: nat.w,
+            srcH: nat.h,
+            flipH: layer.flipH,
+            flipV: layer.flipV,
+            outW: g.w * s,
+            outH: g.h * s,
+            layerW: layer.size.w,
+            layerH: layer.size.h,
+            effects: layer.effects,
+            lut: layer.effects.lut ? (this.luts.get(layer.effects.lut.path) ?? null) : null,
+            lutKey: layer.effects.lut?.path ?? null,
+            mask: m ? this.maskCanvas(m, layer.size.w, layer.size.h) : null,
+            maskKey: m ? maskKey(m, layer.size.w, layer.size.h) : null,
+          });
+          ctx.drawImage(out, -g.w / 2, -g.h / 2, g.w, g.h);
+        } else {
+          if (layer.flipH || layer.flipV) ctx.scale(layer.flipH ? -1 : 1, layer.flipV ? -1 : 1);
+          ctx.drawImage(el, crop.x, crop.y, crop.w, crop.h, -g.w / 2, -g.h / 2, g.w, g.h);
+        }
       } catch {
         /* frame not decodable yet */
       }
+      ctx.restore();
+    }
+    // Adjustment layers: the same colour steps on the finished video picture (before text and captions).
+    for (const a of comp.adjust) {
+      if (!isActive(a, f) || !this.effects()) continue;
+      const lut = a.effects.lut ? (this.luts.get(a.effects.lut.path) ?? null) : null;
+      const out = this.fx!.render({
+        source: this.canvas,
+        crop: { x: 0, y: 0, w: this.canvas.width, h: this.canvas.height },
+        srcW: this.canvas.width,
+        srcH: this.canvas.height,
+        flipH: false,
+        flipV: false,
+        outW: this.canvas.width,
+        outH: this.canvas.height,
+        layerW: W,
+        layerH: H,
+        effects: a.effects,
+        lut,
+        lutKey: a.effects.lut?.path ?? null,
+        mask: null,
+        maskKey: null,
+      });
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.drawImage(out, 0, 0, W, H);
       ctx.restore();
     }
     for (const o of comp.overlays) {
@@ -618,6 +689,159 @@ export class PreviewEngine {
         this.layouts.set(o.id, cached);
       }
       drawText(ctx, o.spec, cached.layout);
+    }
+  }
+
+  private entryFor(layer: VideoLayer): Entry | undefined {
+    if (layer.kind === 'color' || layer.kind === 'solid') return undefined;
+    const key = layer.kind === 'image' ? this.keyFor('i', layer.assetId) : this.keyFor('v', layer.fillOf ?? layer.clipId);
+    return this.entries.get(key);
+  }
+
+  private effects(): boolean {
+    if (this.fx === undefined) {
+      try {
+        this.fx = new EffectsRenderer();
+      } catch (e) {
+        this.fx = null;
+        this.onError(`The preview can't show colour, key and mask effects on this computer (${e instanceof Error ? e.message : 'no GPU'}). The export still applies them.`);
+      }
+    }
+    return !!this.fx;
+  }
+
+  /** The shared mask drawing at the layer's processing size (cached until the mask changes). */
+  private maskCanvas(mask: NonNullable<NonNullable<VideoLayer['effects']>['mask']>, w: number, h: number): HTMLCanvasElement {
+    const key = maskKey(mask, w, h);
+    let c = this.masks.get(key);
+    if (!c) {
+      c = document.createElement('canvas');
+      // A preview-sized copy is enough (the GPU samples it); the export rasterises at full size.
+      const k = Math.min(1, 1024 / Math.max(w, h));
+      c.width = Math.max(2, Math.round(w * k));
+      c.height = Math.max(2, Math.round(h * k));
+      const cx = c.getContext('2d')!;
+      cx.scale(c.width / w, c.height / h);
+      drawMask(cx, mask, w, h);
+      if (this.masks.size > 24) this.masks.clear();
+      this.masks.set(key, c);
+    }
+    return c;
+  }
+
+  /**
+   * Blurred background: shrink the picture, blur it (edges extended, like FFmpeg's clamped blur) and
+   * scale it back up to cover the canvas — the same steps as the export's scale→gblur→scale.
+   */
+  private drawBlurFill(ctx: CanvasRenderingContext2D, el: CanvasImageSource, crop: { x: number; y: number; w: number; h: number }, layer: VideoLayer, g: FrameGeom) {
+    const { small, sigma } = layer.blurFill!;
+    const m = Math.ceil(sigma * 3);
+    const A = this.fillA;
+    const B = this.fillB;
+    A.width = small.w + 2 * m;
+    A.height = small.h + 2 * m;
+    B.width = A.width;
+    B.height = A.height;
+    const a = A.getContext('2d')!;
+    a.imageSmoothingQuality = 'high';
+    a.drawImage(el, crop.x, crop.y, crop.w, crop.h, m, m, small.w, small.h);
+    const { w, h } = small;
+    // Extend the edges outwards so the blur sees the edge colours, not transparency.
+    a.drawImage(A, m, m, 1, h, 0, m, m, h);
+    a.drawImage(A, m + w - 1, m, 1, h, m + w, m, m, h);
+    a.drawImage(A, 0, m, w + 2 * m, 1, 0, 0, w + 2 * m, m);
+    a.drawImage(A, 0, m + h - 1, w + 2 * m, 1, 0, m + h, w + 2 * m, m);
+    const b = B.getContext('2d')!;
+    b.filter = `blur(${sigma.toFixed(2)}px)`;
+    b.drawImage(A, 0, 0);
+    b.filter = 'none';
+    ctx.imageSmoothingQuality = 'low';
+    ctx.drawImage(B, m, m, w, h, -g.w / 2, -g.h / 2, g.w, g.h);
+    ctx.imageSmoothingQuality = 'high';
+  }
+
+  /** Where a layer is drawn at frame `f`: its geometry, wipe, and the top-left after FFmpeg's overlay rounding. */
+  private placement(layer: VideoLayer, f: number) {
+    const comp = this.comp!;
+    const g = layerGeom(layer, f, comp.width, comp.height);
+    const { dx, dy } = layerOffset(layer, f, comp.width, comp.height);
+    const wipe = wipeCut(layer, f, comp.width, comp.height, g);
+    // A wipe crops a doubled (padded) frame, which shifts where FFmpeg places it.
+    let adjX = 0;
+    let adjY = 0;
+    if (wipe) {
+      if (wipe.axis === 'x') adjX = (wipe.keep === 'start' ? wipe.cut - g.procW : wipe.cut) * g.rx;
+      else adjY = (wipe.keep === 'start' ? wipe.cut - g.procH : wipe.cut) * g.ry;
+    }
+    return { g, wipe, ox: overlayPos(g.x + dx + adjX) - adjX, oy: overlayPos(g.y + dy + adjY) - adjY };
+  }
+
+  /** Box a clip occupies on the canvas at the current frame (selection outline). */
+  clipBox(clipId: string): { x: number; y: number; w: number; h: number } | null {
+    const l = this.comp?.video.find((v) => v.clipId === clipId);
+    const f = Math.floor(this.frame);
+    if (!l || !isActive(l, f)) return null;
+    const p = this.placement(l, f);
+    return { x: p.ox, y: p.oy, w: p.g.boxW, h: p.g.boxH };
+  }
+
+  /**
+   * The clip's picture on the canvas at the current frame: centre, size before rotation and rotation
+   * (degrees clockwise) — for the rotated selection outline and the mask handles.
+   */
+  clipFrame(clipId: string): { cx: number; cy: number; w: number; h: number; rotation: number } | null {
+    const l = this.comp?.video.find((v) => v.clipId === clipId);
+    const f = Math.floor(this.frame);
+    if (!l || !isActive(l, f)) return null;
+    const p = this.placement(l, f);
+    return { cx: p.ox + p.g.boxW / 2, cy: p.oy + p.g.boxH / 2, w: p.g.w, h: p.g.h, rotation: p.g.rotation };
+  }
+
+  /**
+   * Colour of the clip's ORIGINAL picture (before key and colour effects) under a canvas point —
+   * the eyedropper for the chroma key. Null when the point isn't on the clip.
+   */
+  pickColor(clipId: string, px: number, py: number): string | null {
+    const l = this.comp?.video.find((v) => v.clipId === clipId);
+    const f = Math.floor(this.frame);
+    if (!l || l.kind === 'solid') return null;
+    const entry = this.entryFor(l);
+    const src = this.sources.get(l.assetId);
+    if (!entry || entry.failed || !src) return null;
+    const nat = naturalSize(entry.el);
+    if (!nat) return null;
+    const { g, ox, oy } = this.placement(l, isActive(l, f) ? f : l.startTicks);
+    const a = (-g.rotation * Math.PI) / 180;
+    const rx = px - (ox + g.boxW / 2);
+    const ry = py - (oy + g.boxH / 2);
+    let u = (rx * Math.cos(a) - ry * Math.sin(a)) / g.w + 0.5;
+    let v = (rx * Math.sin(a) + ry * Math.cos(a)) / g.h + 0.5;
+    if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+    if (l.flipH) u = 1 - u;
+    if (l.flipV) v = 1 - v;
+    const kx = nat.w / Math.max(1, src.width);
+    const ky = nat.h / Math.max(1, src.height);
+    const sx = (l.crop.x + u * l.crop.w) * kx;
+    const sy = (l.crop.y + v * l.crop.h) * ky;
+    const c = document.createElement('canvas');
+    c.width = 3;
+    c.height = 3;
+    const cx = c.getContext('2d', { willReadFrequently: true })!;
+    try {
+      cx.drawImage(entry.el as HTMLVideoElement | HTMLImageElement, Math.max(0, sx - 1.5), Math.max(0, sy - 1.5), 3, 3, 0, 0, 3, 3);
+      const d = cx.getImageData(0, 0, 3, 3).data;
+      let r = 0;
+      let gg = 0;
+      let b = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        r += d[i];
+        gg += d[i + 1];
+        b += d[i + 2];
+      }
+      const hex = (n: number) => Math.round(n / 9).toString(16).padStart(2, '0');
+      return `#${hex(r)}${hex(gg)}${hex(b)}`;
+    } catch {
+      return null;
     }
   }
 
@@ -664,8 +888,8 @@ export class PreviewEngine {
     }
     for (let i = comp.video.length - 1; i >= 0; i--) {
       const l = comp.video[i];
-      if (l.kind === 'solid' || !isActive(l, f)) continue;
-      const r = l.rect;
+      if (l.kind === 'solid' || l.fillOf || !isActive(l, f)) continue;
+      const r = this.clipBox(l.clipId) ?? l.rect;
       if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) return { kind: 'clip', id: l.clipId };
     }
     return null;

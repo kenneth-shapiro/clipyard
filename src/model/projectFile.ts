@@ -6,16 +6,37 @@
  *   1 — initial format.
  *   2 — clip speed, freeze frames, reverse, opacity, rotation & mirroring, picture fades, detached
  *       audio, noise reduction, transition kinds with direction; waveform path for video assets.
+ *   3 — keyframes, colour adjustments, LUTs, chroma key, masks, blurred backgrounds; more canvas shapes.
  * To change the format: bump PROJECT_FILE_VERSION and add a step to MIGRATIONS that upgrades
  * the previous version's raw JSON in place.
  */
 import { z } from 'zod';
-import { clipDefaults, clipDuration, computeDuration, DEFAULT_TRANSFORM, layoutProblem, MAX_GAIN, MAX_SPEED, MIN_SPEED, TRANSITION_DIRECTIONS, TRANSITION_KINDS, trackClips, trackKindFor } from './ops';
+import { emptyKeyframes, KEYFRAME_PROPS, MAX_KEYFRAME_OFFSET, MAX_KEYFRAMES } from './keyframes';
+import { filterById, NEUTRAL_ADJUST } from './look';
+import {
+  clipDefaults,
+  clipDuration,
+  computeDuration,
+  DEFAULT_CANVAS,
+  DEFAULT_TRANSFORM,
+  MAX_ADJUSTMENTS,
+  MAX_MASK_TEXT,
+  KEYFRAME_RANGE,
+  layoutProblem,
+  MASK_SHAPES,
+  MAX_GAIN,
+  MAX_SPEED,
+  MIN_SPEED,
+  TRANSITION_DIRECTIONS,
+  TRANSITION_KINDS,
+  trackClips,
+  trackKindFor,
+} from './ops';
 import { durationSecToTicks, SUPPORTED_FPS } from './ticks';
-import type { ProjectDoc } from './types';
+import type { KeyframeProp, ProjectDoc } from './types';
 
 export const PROJECT_FILE_FORMAT = 'clipyard.project';
-export const PROJECT_FILE_VERSION = 2;
+export const PROJECT_FILE_VERSION = 3;
 export const PROJECT_FILE_EXTENSION = 'clipyard';
 export const MAX_PROJECT_BYTES = 50 * 1024 * 1024;
 
@@ -47,6 +68,32 @@ const MIGRATIONS: Record<number, (raw: RawFile) => RawFile> = {
     }
     return { ...raw, version: 2, doc };
   },
+  // 2 → 3: clips gain keyframes, a filter, colour, LUT, chroma key, mask, canvas fill and stretch
+  // (all off); projects gain adjustment layers (none).
+  2: (raw) => {
+    const doc = isRecord(raw.doc) ? { ...raw.doc } : raw.doc;
+    if (isRecord(doc)) {
+      if (Array.isArray(doc.clips)) {
+        doc.clips = doc.clips.map((c: unknown) =>
+          isRecord(c)
+            ? {
+                ...c,
+                transform: { ...(isRecord(c.transform) ? c.transform : {}), stretch: 1 },
+                keyframes: emptyKeyframes(),
+                filter: null,
+                color: { ...NEUTRAL_ADJUST },
+                lut: null,
+                chromaKey: null,
+                mask: null,
+                canvas: { ...DEFAULT_CANVAS },
+              }
+            : c,
+        );
+      }
+      doc.adjustments = [];
+    }
+    return { ...raw, version: 3, doc };
+  },
 };
 
 const tick = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -62,7 +109,7 @@ const ProjectSchema = z.object({
   height: z.number().int().min(16).max(7680),
   fps: z.number().int().refine((v) => (SUPPORTED_FPS as readonly number[]).includes(v), 'Unsupported frame rate'),
   durationTicks: tick,
-  aspect: z.enum(['9:16', '16:9', '1:1']),
+  aspect: z.enum(['9:16', '16:9', '1:1', '4:5', '4:3', '3:4', '21:9', '2:1']),
   background: hex,
   createdAt: z.string().max(64),
   isSample: z.boolean(),
@@ -102,6 +149,42 @@ const TrackSchema = z.object({
 
 const sourcePoint = z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER);
 
+const keyframeTrack = (prop: KeyframeProp) =>
+  z
+    .array(
+      z.object({
+        t: z.number().int().min(-MAX_KEYFRAME_OFFSET).max(MAX_KEYFRAME_OFFSET),
+        v: frac(KEYFRAME_RANGE[prop][0], KEYFRAME_RANGE[prop][1] + 1e-9),
+        ease: z.enum(['linear', 'smooth']),
+      }),
+    )
+    .max(MAX_KEYFRAMES)
+    .refine((list) => list.every((k, i) => i === 0 || k.t > list[i - 1].t), 'keyframes must be in time order');
+
+const KeyframesSchema = z.object(Object.fromEntries(KEYFRAME_PROPS.map((p) => [p, keyframeTrack(p)])) as Record<KeyframeProp, ReturnType<typeof keyframeTrack>>);
+
+const unit = frac(-1, 1);
+const ColorSchema = z.object({
+  temperature: unit,
+  tint: unit,
+  saturation: unit,
+  exposure: unit,
+  contrast: unit,
+  highlights: unit,
+  shadows: unit,
+  whites: unit,
+  blacks: unit,
+  brilliance: unit,
+  sharpen: frac(0, 1),
+  clarity: frac(0, 1),
+  fade: frac(0, 1),
+  vignette: unit,
+});
+const FilterSchema = z
+  .object({ id: z.string().min(1).max(40).refine((v) => !!filterById(v), 'unknown filter'), intensity: frac(0, 1) })
+  .nullable();
+const LutSchema = z.object({ path: path.min(1), name: z.string().min(1).max(120), intensity: frac(0, 1) }).nullable();
+
 const ClipSchema = z.object({
   id,
   trackId: id,
@@ -120,6 +203,7 @@ const ClipSchema = z.object({
     rotation: frac(-180, 180),
     flipH: z.boolean(),
     flipV: z.boolean(),
+    stretch: frac(0.1, 10),
   }),
   crop: z.object({ left: frac(0, 0.9), top: frac(0, 0.9), right: frac(0, 0.9), bottom: frac(0, 0.9) }),
   opacity: frac(0, 1),
@@ -140,6 +224,36 @@ const ClipSchema = z.object({
       direction: z.enum(TRANSITION_DIRECTIONS as [string, ...string[]]),
     })
     .nullable(),
+  keyframes: KeyframesSchema,
+  filter: FilterSchema,
+  color: ColorSchema,
+  lut: LutSchema,
+  chromaKey: z.object({ color: hex, strength: frac(0, 1), softness: frac(0, 1), despill: z.boolean() }).nullable(),
+  mask: z
+    .object({
+      shape: z.enum(MASK_SHAPES as [string, ...string[]]),
+      text: z.string().max(MAX_MASK_TEXT),
+      x: frac(-0.5, 1.5),
+      y: frac(-0.5, 1.5),
+      width: frac(0.01, 3),
+      height: frac(0.01, 3),
+      rotation: frac(-180, 180),
+      feather: frac(0, 1),
+      roundness: frac(0, 1),
+      invert: z.boolean(),
+    })
+    .nullable(),
+  canvas: z.object({ kind: z.enum(['none', 'color', 'blur']), color: hex, blur: z.union([z.literal(1), z.literal(2), z.literal(3)]) }),
+});
+
+const AdjustmentSchema = z.object({
+  id,
+  name: z.string().min(1).max(60),
+  startTicks: tick,
+  endTicks: tick,
+  filter: FilterSchema,
+  color: ColorSchema,
+  lut: LutSchema,
 });
 
 const TextSchema = z.object({
@@ -176,6 +290,7 @@ const DocSchema = z.object({
   textOverlays: z.array(TextSchema).max(2000),
   captions: z.array(CueSchema).max(5000),
   captionStyle: CaptionStyleSchema,
+  adjustments: z.array(AdjustmentSchema).max(MAX_ADJUSTMENTS),
 });
 
 const FileSchema = z.object({
@@ -276,7 +391,15 @@ export function parseProject(text: string): ParsedProject {
   };
 
   const ids = new Set<string>();
-  const all = [doc.project.id, ...doc.assets.map((a) => a.id), ...doc.tracks.map((t) => t.id), ...doc.clips.map((c) => c.id), ...doc.textOverlays.map((t) => t.id), ...doc.captions.map((c) => c.id)];
+  const all = [
+    doc.project.id,
+    ...doc.assets.map((a) => a.id),
+    ...doc.tracks.map((t) => t.id),
+    ...doc.clips.map((c) => c.id),
+    ...doc.textOverlays.map((t) => t.id),
+    ...doc.captions.map((c) => c.id),
+    ...doc.adjustments.map((a) => a.id),
+  ];
   for (const i of all) {
     if (ids.has(i)) fail(`duplicate id ${i}.`);
     ids.add(i);
@@ -306,6 +429,7 @@ export function parseProject(text: string): ParsedProject {
   }
   for (const t of doc.textOverlays) if (t.endTicks <= t.startTicks) fail(`text ${t.id} has no length.`);
   for (const q of doc.captions) if (q.endTicks <= q.startTicks) fail(`caption ${q.id} has no length.`);
+  for (const a of doc.adjustments) if (a.endTicks <= a.startTicks) fail(`adjustment layer ${a.id} has no length.`);
   doc.captions = [...doc.captions].sort((a, b) => a.startTicks - b.startTicks);
   const dur = computeDuration(doc);
   if (dur !== doc.project.durationTicks) {

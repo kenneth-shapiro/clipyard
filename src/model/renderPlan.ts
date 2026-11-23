@@ -3,17 +3,28 @@
  * It is compiled from the same Composition the preview draws. The Rust side validates it again
  * and turns it into an FFmpeg filter graph.
  */
-import type { Composition, LayerTransition, Rect } from './composition';
-import type { ProjectDoc } from './types';
+import type { BlurFill, Composition, LayerEffects, LayerMotion, LayerTransition, Rect } from './composition';
+import type { Keyframe, ProjectDoc } from './types';
 
-export const RENDER_PLAN_VERSION = 2;
+export const RENDER_PLAN_VERSION = 3;
 export const MAX_EXPORT_SEC = 3 * 60 * 60;
 
+/** Mask image rasterised by the shared mask renderer at the layer's processing size. */
+export interface PlanImage {
+  pngBase64?: string;
+  /** Alternative to `pngBase64` for headless/CLI renders. */
+  pngPath?: string;
+}
+
+export interface PlanEffects extends Omit<LayerEffects, 'mask'> {
+  mask: PlanImage | null;
+}
+
 export interface PlanVideoLayer {
-  kind: 'video' | 'image' | 'solid';
-  /** Media file (the reversed copy for reversed clips); empty for solid layers. */
+  kind: 'video' | 'image' | 'solid' | 'color';
+  /** Media file (the reversed copy for reversed clips); empty for solid and colour layers. */
   path: string;
-  /** Solid layer colour. */
+  /** Solid / colour layer colour. */
   color: string | null;
   startTicks: number;
   endTicks: number;
@@ -32,6 +43,9 @@ export interface PlanVideoLayer {
   fadeOutTicks: number;
   transIn: LayerTransition | null;
   transOut: LayerTransition | null;
+  motion: LayerMotion | null;
+  effects: PlanEffects | null;
+  blurFill: BlurFill | null;
 }
 
 export interface PlanAudioLayer {
@@ -48,6 +62,8 @@ export interface PlanAudioLayer {
   fadeOutTicks: number;
   /** Noise reduction 0 (off) – 3 (strong). */
   denoise: number;
+  /** Volume keyframes (replace `volume`), or null. */
+  volumeKeys: Keyframe[] | null;
 }
 
 export interface PlanOverlay {
@@ -64,23 +80,49 @@ export interface PlanOverlay {
   pngPath?: string;
 }
 
+/** An adjustment layer's colour steps over a time range (applied to the finished video picture). */
+export interface PlanAdjustLayer {
+  startTicks: number;
+  endTicks: number;
+  effects: PlanEffects;
+}
+
+export type QualityPreset = 'high' | 'standard' | 'draft';
+export type ExportFormat = 'mp4' | 'mp3' | 'wav' | 'm4a' | 'gif';
+export const AUDIO_FORMATS: readonly ExportFormat[] = ['mp3', 'wav', 'm4a'];
+export const isAudioOnly = (f: ExportFormat): boolean => AUDIO_FORMATS.includes(f);
+/** Frame rates a GIF can be made at. */
+export const GIF_FPS = [10, 15, 20] as const;
+
 export interface RenderOutput {
   path: string;
-  /** x264 constant rate factor (lower = better quality). */
+  format: ExportFormat;
+  /** FFmpeg video encoder (`libx264`, `libx265`, `h264_nvenc`, `hevc_amf`, …); unused for audio-only. */
+  encoder: string;
+  quality: QualityPreset;
+  /** Target video bitrate in Mbit/s, or null to encode at the quality preset. */
+  bitrateMbps: number | null;
+  /** Output frame rate; 0 = the project rate. */
+  fps: number;
+  /** x264 constant rate factor of the quality preset (lower = better quality). */
   crf: number;
   preset: 'veryfast' | 'faster' | 'medium';
   audioBitrateK: number;
+  /** Export only this part of the timeline (project frames, end exclusive). */
+  range: { startTicks: number; endTicks: number } | null;
 }
 
 export interface RenderPlan {
   version: typeof RENDER_PLAN_VERSION;
   width: number;
   height: number;
+  /** Project frame rate (timeline ticks). */
   fps: number;
   durationTicks: number;
   background: string;
   video: PlanVideoLayer[];
   audio: PlanAudioLayer[];
+  adjust: PlanAdjustLayer[];
   overlays: PlanOverlay[];
   output: RenderOutput;
 }
@@ -91,17 +133,23 @@ export interface RasterizedOverlay {
   pngPath?: string;
 }
 
-export type QualityPreset = 'high' | 'standard' | 'draft';
+const X264: Record<QualityPreset, { crf: number; preset: RenderOutput['preset']; audioBitrateK: number }> = {
+  high: { crf: 18, preset: 'medium', audioBitrateK: 192 },
+  standard: { crf: 21, preset: 'faster', audioBitrateK: 192 },
+  draft: { crf: 28, preset: 'veryfast', audioBitrateK: 128 },
+};
 
-export function outputSettings(path: string, q: QualityPreset): RenderOutput {
-  switch (q) {
-    case 'high':
-      return { path, crf: 18, preset: 'medium', audioBitrateK: 192 };
-    case 'standard':
-      return { path, crf: 21, preset: 'faster', audioBitrateK: 192 };
-    case 'draft':
-      return { path, crf: 28, preset: 'veryfast', audioBitrateK: 128 };
-  }
+/** Output settings for a quality preset (H.264 MP4 at the project rate unless `extra` says otherwise). */
+export function outputSettings(path: string, q: QualityPreset, extra: Partial<RenderOutput> = {}): RenderOutput {
+  return { path, format: 'mp4', encoder: 'libx264', quality: q, bitrateMbps: null, fps: 0, range: null, ...X264[q], ...extra };
+}
+
+/** Frames the exported file will have. */
+export function exportFrameCount(plan: Pick<RenderPlan, 'fps' | 'durationTicks' | 'output'>): number {
+  const r = plan.output.range;
+  const len = r ? r.endTicks - r.startTicks : plan.durationTicks;
+  const out = plan.output.fps || plan.fps;
+  return out === plan.fps ? len : Math.max(1, Math.round((len * out) / plan.fps));
 }
 
 /** Problems that block export, as user-facing sentences. */
@@ -134,6 +182,7 @@ export function buildRenderPlan(
   rasterized: ReadonlyMap<string, RasterizedOverlay>,
   output: RenderOutput,
   reversedPaths: ReadonlyMap<string, string> = new Map(),
+  masks: ReadonlyMap<string, PlanImage> = new Map(),
 ): RenderPlan {
   const assets = new Map(doc.assets.map((a) => [a.id, a]));
   const pathOf = (id: string, reversed = false) => {
@@ -146,8 +195,13 @@ export function buildRenderPlan(
     }
     return a.localPath; // export always uses the original, never the proxy
   };
+  const range = output.range;
+  // Layers entirely outside the exported range are left out (they would only cost decoding time).
+  const inRange = (l: { startTicks: number; endTicks: number }) => !range || (l.endTicks > range.startTicks && l.startTicks < range.endTicks);
+  const audioOnly = isAudioOnly(output.format);
   const overlays: PlanOverlay[] = [];
-  for (const o of comp.overlays) {
+  for (const o of audioOnly ? [] : comp.overlays) {
+    if (!inRange(o)) continue;
     const r = rasterized.get(o.id);
     if (!r) throw new Error(`Overlay ${o.id} was not rasterised.`);
     if (r.box.w < 1 || r.box.h < 1) continue;
@@ -170,27 +224,43 @@ export function buildRenderPlan(
     fps: comp.fps,
     durationTicks: comp.durationTicks,
     background: comp.background,
-    video: comp.video.map((l) => ({
-      kind: l.kind,
-      path: l.kind === 'solid' ? '' : pathOf(l.assetId, l.reversed),
-      color: l.color,
-      startTicks: l.startTicks,
-      endTicks: l.endTicks,
-      srcStartSec: l.srcStartSec,
-      rate: l.rate,
-      crop: l.crop,
-      size: l.size,
-      rect: l.rect,
-      rotation: l.rotation,
-      flipH: l.flipH,
-      flipV: l.flipV,
-      opacity: l.opacity,
-      fadeInTicks: l.fadeInTicks,
-      fadeOutTicks: l.fadeOutTicks,
-      transIn: l.transIn,
-      transOut: l.transOut,
-    })),
-    audio: comp.audio.map((l) => ({
+    video: (audioOnly ? [] : comp.video.filter(inRange)).map((l) => {
+      let effects: PlanEffects | null = null;
+      if (l.effects) {
+        const { mask, ...rest } = l.effects;
+        let image: PlanImage | null = null;
+        if (mask) {
+          image = masks.get(l.clipId) ?? null;
+          if (!image) throw new Error(`The mask of clip ${l.clipId} was not rasterised.`);
+        }
+        effects = { ...rest, mask: image };
+      }
+      return {
+        kind: l.kind,
+        path: l.kind === 'solid' || l.kind === 'color' ? '' : pathOf(l.assetId, l.reversed),
+        color: l.color,
+        startTicks: l.startTicks,
+        endTicks: l.endTicks,
+        srcStartSec: l.srcStartSec,
+        rate: l.rate,
+        crop: l.crop,
+        size: l.size,
+        rect: l.rect,
+        rotation: l.rotation,
+        flipH: l.flipH,
+        flipV: l.flipV,
+        opacity: l.opacity,
+        fadeInTicks: l.fadeInTicks,
+        fadeOutTicks: l.fadeOutTicks,
+        transIn: l.transIn,
+        transOut: l.transOut,
+        motion: l.motion,
+        effects,
+        blurFill: l.blurFill,
+      };
+    }),
+    adjust: (audioOnly ? [] : comp.adjust.filter(inRange)).map((a) => ({ startTicks: a.startTicks, endTicks: a.endTicks, effects: { ...a.effects, key: null, mask: null } })),
+    audio: (output.format === 'gif' ? [] : comp.audio.filter(inRange)).map((l) => ({
       path: pathOf(l.assetId, l.reversed),
       startTicks: l.startTicks,
       endTicks: l.endTicks,
@@ -201,8 +271,9 @@ export function buildRenderPlan(
       fadeInTicks: l.fadeInTicks,
       fadeOutTicks: l.fadeOutTicks,
       denoise: l.denoise,
+      volumeKeys: l.volumeKeys,
     })),
     overlays,
-    output,
+    output: { ...output, fps: output.fps > 0 ? output.fps : comp.fps },
   };
 }

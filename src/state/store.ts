@@ -4,17 +4,43 @@
  */
 import { useSyncExternalStore } from 'react';
 import { buildComposition } from '../model/composition';
-import { createDoc, newId, type NewProjectOptions } from '../model/doc';
+import { createDoc, newId, sizeForShortSide, type NewProjectOptions } from '../model/doc';
 import { commit, createHistory, mapAll, redo as historyRedo, undo as historyUndo, undoLabel, redoLabel, type History } from '../model/history';
 import * as ops from '../model/ops';
 import { baseName, dirName, parseProject, ProjectFileError, serializeProject } from '../model/projectFile';
-import { buildRenderPlan, exportProblems, outputSettings, reversedAssetsNeeded, type QualityPreset, type RasterizedOverlay } from '../model/renderPlan';
-import { MAX_SRT_BYTES, parseSrt, writeSrt } from '../model/srt';
+import {
+  buildRenderPlan,
+  exportFrameCount,
+  exportProblems,
+  isAudioOnly,
+  outputSettings,
+  reversedAssetsNeeded,
+  type ExportFormat,
+  type PlanImage,
+  type QualityPreset,
+  type RasterizedOverlay,
+} from '../model/renderPlan';
+import { cuesInRange, MAX_SRT_BYTES, parseSrt, writeSrt } from '../model/srt';
 import { durationSecToTicks, formatTimecode } from '../model/ticks';
-import { EditError, type Asset, type ProjectDoc, type RenderJob, type Ticks } from '../model/types';
-import { backend, errorKind, errorMessage, isDesktop, type FfmpegTools, type MediaInfo, type RenderOutcome } from '../platform/backend';
+import {
+  EditError,
+  type Asset,
+  type Clip,
+  type ClipLut,
+  type ColorAdjust,
+  type KeyframeProp,
+  type ProjectDoc,
+  type RenderJob,
+  type Ticks,
+  type TransitionDirection,
+  type TransitionKind,
+} from '../model/types';
+import { backend, errorKind, errorMessage, isDesktop, type EncoderSupport, type FfmpegTools, type MediaInfo, type RenderOutcome } from '../platform/backend';
+import type { LutTable } from '../render/effectsGL';
+import { rasterizeMask } from '../render/maskRaster';
 import type { PreviewEngine } from '../render/previewEngine';
 import { rasterizeOverlay } from '../render/textRaster';
+import { loadLookPresets, loadLutLibrary, saveLookPresets, saveLutLibrary, type LookPreset } from '../ui/prefs';
 
 // ───────────────────────────── tiny store ─────────────────────────────
 
@@ -37,10 +63,22 @@ class Store<T extends object> {
   };
 }
 
-export type SelectionKind = 'clip' | 'text' | 'caption';
+/** `transition`: the transition INTO clip `id`; `adjust`: an adjustment layer. */
+export type SelectionKind = 'clip' | 'text' | 'caption' | 'adjust' | 'transition';
 export interface Selection {
   kind: SelectionKind;
   id: string;
+}
+
+/** Something being dragged from the left panel onto the timeline. */
+export interface PanelDrag {
+  kind: 'asset' | 'transition' | 'filter' | 'preset' | 'lut' | 'adjustment';
+  /** Asset id, transition kind, filter id, saved preset id, LUT file path or 'custom'. */
+  id: string;
+  direction?: TransitionDirection;
+  name: string;
+  x: number;
+  y: number;
 }
 export type ProxyState = 'none' | 'running' | 'ready' | 'failed';
 /** Derived media built on demand from the original: a reversed copy, or noise-reduced sound. */
@@ -103,15 +141,48 @@ export interface EditorState {
   recovery: Recovery | null;
   autosaveError: string | null;
   shortcutsOpen: boolean;
-  binDrag: { assetId: string; name: string; x: number; y: number } | null;
+  binDrag: PanelDrag | null;
   dropHover: boolean;
   timelineHeight: number;
-  leftTab: 'media' | 'text' | 'captions';
+  leftTab: LeftTab;
+  /** Player view (not project data): zoom (0 = fit), half-resolution preview, rulers and guides. */
+  player: PlayerView;
   /** Something has been copied (enables Paste). */
   clipboardReady: boolean;
+  /** LUT files the project uses, by path (the tables themselves live in `lutTables`). */
+  lutStatus: Record<string, { state: 'loading' | 'ready' | 'failed'; error: string | null }>;
+  /** Eyedropper: the next click on the preview picks the key colour for this clip. */
+  picking: { clipId: string } | null;
+  /** Export encoders that work on this machine (probed when the export dialog opens). */
+  encoders: EncoderSupport | null;
+  /** Adjustment presets the user saved. */
+  presets: LookPreset[];
+  /** LUT files the user imported into the Adjustment panel (kept between sessions). */
+  lutLibrary: Array<{ path: string; name: string }>;
+  /** The clip whose Mask panel is open: the preview shows that mask's handles. */
+  maskEditing: string | null;
+  /** A guide being dragged out of a ruler (project pixels). */
+  guideDraft: { axis: 'x' | 'y'; v: number } | null;
+}
+
+export type LeftTab = 'media' | 'text' | 'captions' | 'transitions' | 'filters' | 'adjustment';
+
+export interface PlayerView {
+  /** Preview zoom (1 = 100% of the project size); 0 fits the canvas to the player. */
+  zoom: number;
+  /** Draw the preview at half resolution (smoother on slow machines). */
+  half: boolean;
+  rulers: boolean;
+  /** Guide lines, in project pixels. */
+  guides: { x: number[]; y: number[] };
+  /** Show the title-safe area and centre lines. */
+  safeZone: boolean;
 }
 
 const idleExport: ExportState = { phase: 'idle', job: null, note: null, errorKind: null, outcome: null, startedAt: 0 };
+
+/** Loaded LUT tables by file path (kept out of the store state: they can be large). */
+export const lutTables = new Map<string, LutTable>();
 
 export const store = new Store<EditorState>({
   screen: 'welcome',
@@ -136,7 +207,15 @@ export const store = new Store<EditorState>({
   dropHover: false,
   timelineHeight: typeof window === 'undefined' ? 300 : Math.max(220, Math.min(330, Math.round(window.innerHeight * 0.36))),
   leftTab: 'media',
+  player: { zoom: 0, half: false, rulers: false, guides: { x: [], y: [] }, safeZone: false },
   clipboardReady: false,
+  lutStatus: {},
+  picking: null,
+  encoders: null,
+  presets: typeof window === 'undefined' ? [] : loadLookPresets(),
+  lutLibrary: typeof window === 'undefined' ? [] : loadLutLibrary(),
+  maskEditing: null,
+  guideDraft: null,
 });
 
 /** Playhead lives in its own store so 60 fps updates don't re-render the whole editor. */
@@ -147,6 +226,10 @@ export function useEditor<R>(sel: (s: EditorState) => R): R {
 }
 export function usePlayhead(): number {
   return useSyncExternalStore(playheadStore.subscribe, () => playheadStore.get().frame);
+}
+/** Whole playhead frame while paused (-1 during playback, so panels don't re-render 30 times a second). */
+export function usePausedFrame(): number {
+  return useSyncExternalStore(playheadStore.subscribe, () => (store.get().playing ? -1 : Math.floor(playheadStore.get().frame)));
 }
 
 // ───────────────────────────── revisions (dirty tracking) ─────────────────────────────
@@ -264,12 +347,16 @@ function afterChange() {
     const exists =
       (sel.kind === 'clip' && d.clips.some((c) => c.id === sel.id)) ||
       (sel.kind === 'text' && d.textOverlays.some((t) => t.id === sel.id)) ||
-      (sel.kind === 'caption' && d.captions.some((c) => c.id === sel.id));
+      (sel.kind === 'caption' && d.captions.some((c) => c.id === sel.id)) ||
+      (sel.kind === 'adjust' && d.adjustments.some((a) => a.id === sel.id)) ||
+      (sel.kind === 'transition' && d.clips.some((c) => c.id === sel.id && c.transitionIn));
     if (!exists) store.set({ selection: null });
   }
   if (playhead() > d.project.durationTicks) seek(d.project.durationTicks);
+  if (s.picking && !d.clips.some((c) => c.id === s.picking!.clipId)) store.set({ picking: null });
   scheduleAutosave();
   ensureVariants();
+  ensureLuts();
 }
 
 export function undo() {
@@ -471,6 +558,7 @@ async function openDoc(doc: ProjectDoc, projectPath: string | null, opts: { dirt
     export: idleExport,
     exportOpen: false,
     leftTab: 'media',
+    picking: null,
   });
   playheadStore.set({ frame: 0 });
   engine?.seek(0);
@@ -481,6 +569,7 @@ async function openDoc(doc: ProjectDoc, projectPath: string | null, opts: { dirt
   }
   if (thumbRegen.length) void rebuildThumbnails(thumbRegen);
   ensureVariants();
+  ensureLuts();
   if (opts.dirty) scheduleAutosave();
 }
 
@@ -847,6 +936,338 @@ export function retryVariant(assetId: string, kind: VariantKind) {
   void startVariant(assetId, kind).catch(() => {});
 }
 
+// ───────────────────────────── LUTs ─────────────────────────────
+
+/** Load a LUT table for the preview (shared by every clip using that file). */
+export async function loadLutTable(path: string): Promise<boolean> {
+  store.set((s) => ({ lutStatus: { ...s.lutStatus, [path]: { state: 'loading', error: null } } }));
+  try {
+    const lut = await backend.loadLut(path);
+    lutTables.set(path, { size: lut.size, data: Float32Array.from(lut.data) });
+    store.set((s) => ({ lutStatus: { ...s.lutStatus, [path]: { state: 'ready', error: null } } }));
+    return true;
+  } catch (e) {
+    lutTables.delete(path);
+    store.set((s) => ({ lutStatus: { ...s.lutStatus, [path]: { state: 'failed', error: errorMessage(e) } } }));
+    return false;
+  }
+}
+
+/** Load every LUT the project uses that isn't loaded yet. */
+export function ensureLuts() {
+  const s = store.get();
+  const d = docOf(s);
+  if (!d || !isDesktop()) return;
+  for (const item of [...d.clips, ...d.adjustments]) {
+    const p = item.lut?.path;
+    if (p && !s.lutStatus[p]) void loadLutTable(p);
+  }
+}
+
+/** The Adjustment panel's LUT list: the user's library, then LUTs this project uses or that were loaded this session. */
+export function knownLuts(): Array<{ path: string; name: string }> {
+  const s = store.get();
+  const d = docOf(s);
+  const out = new Map<string, string>();
+  for (const l of s.lutLibrary) out.set(l.path, l.name);
+  for (const item of [...(d?.clips ?? []), ...(d?.adjustments ?? [])]) if (item.lut && !out.has(item.lut.path)) out.set(item.lut.path, item.lut.name);
+  for (const [path, st] of Object.entries(s.lutStatus)) if (st.state === 'ready' && !out.has(path)) out.set(path, baseName(path).replace(/\.cube$/i, ''));
+  return [...out].map(([path, name]) => ({ path, name }));
+}
+
+/** Choose a .cube file, load it and add it to the LUT library (returns it for applying); the project is unchanged. */
+export async function pickLut(): Promise<ClipLut | null> {
+  const path = await backend.pickLut();
+  if (!path) return null;
+  if (!(await loadLutTable(path))) {
+    toast('error', store.get().lutStatus[path]?.error ?? 'That LUT file could not be read.');
+    return null;
+  }
+  const name = baseName(path).replace(/\.cube$/i, '');
+  const lutLibrary = [...store.get().lutLibrary.filter((l) => l.path !== path), { path, name }];
+  store.set({ lutLibrary });
+  saveLutLibrary(lutLibrary);
+  return { path, name, intensity: 1 };
+}
+
+/** Take a LUT out of the library (projects that use it keep it). */
+export function forgetLut(path: string) {
+  const lutLibrary = store.get().lutLibrary.filter((l) => l.path !== path);
+  store.set({ lutLibrary });
+  saveLutLibrary(lutLibrary);
+}
+
+// ───────────────────────────── filters, adjustment layers, presets ─────────────────────────────
+
+/** Put a built-in filter on a clip at full strength (replaces its previous filter). */
+export function applyFilterToClip(clipId: string, filterId: string | null) {
+  if (apply(filterId ? 'Apply filter' : 'Remove filter', (d) => ops.updateClip(d, clipId, { filter: filterId ? { id: filterId, intensity: 1 } : null }))) select({ kind: 'clip', id: clipId });
+}
+
+/** Add an adjustment layer at the playhead (optionally carrying a filter) and select it. */
+export function addAdjustmentAt(
+  at = Math.floor(playhead()),
+  filterId: string | null = null,
+  look: { color?: ColorAdjust; lut?: ClipLut | null; name?: string } = {},
+): string | null {
+  let id = '';
+  if (look.lut && !lutTables.has(look.lut.path)) void loadLutTable(look.lut.path);
+  const ok = apply('Add adjustment layer', (d) => {
+    const r = ops.addAdjustment(d, at, { filter: filterId ? { id: filterId, intensity: 1 } : null, color: look.color, lut: look.lut ?? null, name: look.name });
+    id = r.id;
+    return r.doc;
+  });
+  if (!ok) return null;
+  select({ kind: 'adjust', id });
+  return id;
+}
+
+export function savePreset(name: string, look: { color: ColorAdjust; lut: ClipLut | null; filter: LookPreset['filter'] }) {
+  const n = name.trim().slice(0, 40) || 'My look';
+  const presets = [...store.get().presets.filter((p) => p.name !== n), { id: newId('look'), name: n, color: { ...look.color }, lut: look.lut ? { ...look.lut } : null, filter: look.filter ? { ...look.filter } : null }];
+  store.set({ presets });
+  saveLookPresets(presets);
+  toast('success', `Saved “${n}”. Find it under My presets in the Adjustment panel.`);
+}
+
+export function deletePreset(id: string) {
+  const before = store.get().presets;
+  const gone = before.find((p) => p.id === id);
+  if (!gone) return;
+  const presets = before.filter((p) => p.id !== id);
+  store.set({ presets });
+  saveLookPresets(presets);
+  toast('info', `Deleted the preset “${gone.name}”.`, {
+    label: 'Undo',
+    run: () => {
+      const back = [...store.get().presets.filter((p) => p.id !== id), gone];
+      store.set({ presets: back });
+      saveLookPresets(back);
+    },
+  });
+}
+
+/** Apply a saved look to a clip or an adjustment layer. */
+export function applyPreset(target: Selection, presetId: string) {
+  const p = store.get().presets.find((x) => x.id === presetId);
+  if (!p) return;
+  if (p.lut) void loadLutTable(p.lut.path);
+  const patch = { color: { ...p.color }, lut: p.lut ? { ...p.lut } : null, filter: p.filter ? { ...p.filter } : null };
+  if (target.kind === 'clip') apply(`Apply ${p.name}`, (d) => ops.updateClip(d, target.id, patch));
+  else if (target.kind === 'adjust') apply(`Apply ${p.name}`, (d) => ops.updateAdjustment(d, target.id, patch));
+}
+
+/** Put a LUT (already loaded, or loading) on a clip or an adjustment layer at full intensity. */
+export function applyLutTo(target: Selection, lut: { path: string; name: string }) {
+  if (!lutTables.has(lut.path)) void loadLutTable(lut.path);
+  const value = { path: lut.path, name: lut.name, intensity: 1 };
+  if (target.kind === 'clip') apply('Apply LUT', (d) => ops.updateClip(d, target.id, { lut: value }));
+  else if (target.kind === 'adjust') apply('Apply LUT', (d) => ops.updateAdjustment(d, target.id, { lut: value }));
+}
+
+/** The selected clip (with a picture) or adjustment layer, which a look from the left panel's "+" goes on. */
+export function lookTarget(): Selection | null {
+  const s = store.get();
+  const d = docOf(s);
+  const sel = s.selection;
+  if (!d || !sel) return null;
+  if (sel.kind === 'adjust' && d.adjustments.some((a) => a.id === sel.id)) return sel;
+  if (sel.kind === 'clip') {
+    const c = d.clips.find((x) => x.id === sel.id);
+    if (c && !c.audioOnly && d.assets.find((a) => a.id === c.assetId)?.kind !== 'audio') return sel;
+  }
+  return null;
+}
+
+/**
+ * Apply something from the Filters or Adjustment panel to `target` (or, when that is null, to a new
+ * adjustment layer starting at `at`). One undo step either way.
+ */
+export function applyLook(target: Selection | null, look: { filter?: string; preset?: string; lut?: { path: string; name: string }; custom?: boolean }, at = Math.floor(playhead())) {
+  const preset = look.preset ? store.get().presets.find((p) => p.id === look.preset) : undefined;
+  if (look.preset && !preset) return;
+  if (!target) {
+    if (look.custom) addAdjustmentAt(at);
+    else if (look.filter) addAdjustmentAt(at, look.filter);
+    else if (preset) addAdjustmentAt(at, preset.filter?.id ?? null, { color: preset.color, lut: preset.lut, name: preset.name });
+    else if (look.lut) addAdjustmentAt(at, null, { lut: { ...look.lut, intensity: 1 } });
+    return;
+  }
+  if (look.filter) {
+    if (target.kind === 'clip') applyFilterToClip(target.id, look.filter);
+    else apply('Apply filter', (d) => ops.updateAdjustment(d, target.id, { filter: { id: look.filter!, intensity: 1 } }));
+  } else if (preset) applyPreset(target, preset.id);
+  else if (look.lut) applyLutTo(target, look.lut);
+  else if (look.custom) addAdjustmentAt(at);
+}
+
+// ───────────────────────────── transitions from the panel ─────────────────────────────
+
+/** Put a transition on the cut into `clipId` (half a second, or shorter when the clips are short). */
+export function applyTransitionToClip(clipId: string, kind: TransitionKind, direction: TransitionDirection = 'left'): boolean {
+  const d = currentDoc();
+  const clip = d.clips.find((c) => c.id === clipId);
+  if (!clip) return false;
+  const fps = d.project.fps;
+  const list = ops.trackClips(d, clip.trackId);
+  const prev = list[list.findIndex((c) => c.id === clipId) - 1];
+  if (!prev) {
+    toast('info', 'Transitions go on a cut: drop it where two clips meet.');
+    return false;
+  }
+  const max = Math.max(1, Math.min(ops.MAX_TRANSITION_SEC * fps, Math.min(ops.clipDuration(clip), ops.clipDuration(prev)) - 1));
+  const len = Math.max(kind === 'dipBlack' || kind === 'dipWhite' ? 2 : 1, Math.min(clip.transitionIn?.durationTicks ?? Math.round(fps / 2), max));
+  const ok = apply(clip.transitionIn ? 'Change transition' : 'Add transition', (x) => ops.setTransition(x, clipId, len, { kind, direction }));
+  if (ok) select({ kind: 'transition', id: clipId });
+  return ok;
+}
+
+/**
+ * The cut nearest the playhead — on the selected clip's track, or on any video track when no clip
+ * is selected: the clip after it.
+ */
+export function cutNearPlayhead(): string | null {
+  const d = currentDoc();
+  const sel = store.get().selection;
+  const selClip = sel?.kind === 'clip' || sel?.kind === 'transition' ? d.clips.find((c) => c.id === sel.id) : undefined;
+  const tracks = selClip ? [selClip.trackId] : d.tracks.filter((t) => t.kind === 'video').map((t) => t.id);
+  const ph = playhead();
+  let best: string | null = null;
+  let dist = Infinity;
+  for (const track of tracks) {
+    const list = ops.trackClips(d, track);
+    list.forEach((c, i) => {
+      if (i === 0) return;
+      if (!c.transitionIn && ops.clipEnd(list[i - 1]) !== c.startTicks) return;
+      const dd = Math.abs(c.startTicks - ph);
+      if (dd < dist) {
+        dist = dd;
+        best = c.id;
+      }
+    });
+  }
+  return best;
+}
+
+/** "+" on a transition: apply it to the cut nearest the playhead. */
+export function applyTransitionNearPlayhead(kind: TransitionKind, direction: TransitionDirection = 'left') {
+  const id = cutNearPlayhead();
+  if (!id) {
+    toast('info', 'There is no cut to put a transition on. Place two clips next to each other first.');
+    return;
+  }
+  applyTransitionToClip(id, kind, direction);
+}
+
+// ───────────────────────────── player view ─────────────────────────────
+
+export function setPlayerView(patch: Partial<PlayerView>) {
+  store.set((s) => ({ player: { ...s.player, ...patch } }));
+}
+
+/** Choose a .cube file and apply it to a clip at full intensity. */
+export async function importLutForClip(clipId: string) {
+  const path = await backend.pickLut();
+  if (!path) return;
+  if (!(await loadLutTable(path))) {
+    toast('error', store.get().lutStatus[path]?.error ?? 'That LUT file could not be read.');
+    return;
+  }
+  const name = baseName(path).replace(/\.cube$/i, '');
+  apply('Apply LUT', (d) => ops.updateClip(d, clipId, { lut: { path, name, intensity: 1 } }));
+}
+
+export function applyLookToTrack(clipId: string) {
+  let count = 0;
+  if (apply('Apply look to track', (d) => {
+    const r = ops.applyLookToTrack(d, clipId);
+    count = r.count;
+    return r.doc;
+  }))
+    toast('success', `Applied this look to ${count} more clip${count === 1 ? '' : 's'}.`);
+}
+
+export function applyBackgroundToTrack(clipId: string) {
+  let count = 0;
+  if (apply('Apply background to track', (d) => {
+    const r = ops.applyBackgroundToTrack(d, clipId);
+    count = r.count;
+    return r.doc;
+  }))
+    toast('success', `Applied this background to ${count} more clip${count === 1 ? '' : 's'}.`);
+}
+
+// ───────────────────────────── chroma key eyedropper ─────────────────────────────
+
+export function startPicking(clipId: string) {
+  engine?.pause();
+  store.set({ picking: { clipId } });
+}
+
+export function stopPicking() {
+  store.set({ picking: null });
+}
+
+/** Pick the key colour under a canvas point (project pixels). */
+export function pickKeyColorAt(px: number, py: number): boolean {
+  const p = store.get().picking;
+  if (!p) return false;
+  const color = engine?.pickColor(p.clipId, px, py) ?? null;
+  if (!color) {
+    toast('info', 'Click on the clip’s picture to pick the colour to remove.');
+    return false;
+  }
+  store.set({ picking: null });
+  return apply('Pick key colour', (d) => ops.updateClip(d, p.clipId, { chromaKey: { color } }));
+}
+
+// ───────────────────────────── keyframes ─────────────────────────────
+
+/** Clip frame under the playhead, or null when the playhead isn't over the clip. */
+export function clipFrameAtPlayhead(clip: Clip): number | null {
+  const k = Math.floor(playhead()) - clip.startTicks;
+  return k >= 0 && k < ops.clipDuration(clip) ? k : null;
+}
+
+/**
+ * Keyframe button: add/remove a keyframe at the playhead. With several properties (Position is
+ * X and Y) they go together: if any has a keyframe here, all lose theirs; otherwise all get one.
+ */
+export function toggleKeyframeAtPlayhead(clipId: string, prop: KeyframeProp | readonly KeyframeProp[]) {
+  const props = typeof prop === 'string' ? [prop] : prop;
+  const d = currentDoc();
+  const clip = ops.getClip(d, clipId);
+  const k = clipFrameAtPlayhead(clip);
+  if (k === null) {
+    toast('info', 'Move the playhead over the clip to add a keyframe there.');
+    return;
+  }
+  const had = props.some((p) => clip.keyframes[p].some((x) => x.t === k));
+  apply(had ? 'Remove keyframe' : 'Add keyframe', (doc) => {
+    let out = doc;
+    for (const p of props) if (ops.getClip(out, clipId).keyframes[p].some((x) => x.t === k) === had) out = ops.toggleKeyframe(out, clipId, p, k);
+    return out;
+  });
+}
+
+/** Section reset: stop animating `props` and set the given static values (one undo step). */
+export function resetClipProps(clipId: string, label: string, props: readonly KeyframeProp[], patch: ops.ClipPatch) {
+  apply(label, (doc) => {
+    let out = doc;
+    for (const p of props) out = ops.clearKeyframes(out, clipId, p);
+    return ops.updateClip(out, clipId, patch);
+  });
+}
+
+/** Move the playhead to the previous/next keyframe of a clip (any property, or one property). */
+export function jumpToKeyframe(clipId: string, dir: -1 | 1, props?: KeyframeProp[]) {
+  const clip = ops.getClip(currentDoc(), clipId);
+  const times = ops.keyframeTimes(clip, props);
+  const k = Math.floor(playhead()) - clip.startTicks;
+  const t = dir < 0 ? [...times].reverse().find((x) => x < k) : times.find((x) => x > k);
+  if (t !== undefined) seek(clip.startTicks + t);
+}
+
 export function addAssetToTimeline(assetId: string, opts: ops.AddClipOptions = {}) {
   let clipId = '';
   const ok = apply('Add clip', (d) => {
@@ -974,9 +1395,16 @@ export function deleteSelection(ripple = false) {
       toast('info', ripple ? 'Clip deleted and gap closed.' : 'Clip deleted.', { label: 'Undo', run: undo });
   } else if (sel.kind === 'text') {
     if (apply('Delete text', (d) => ops.deleteText(d, sel.id))) toast('info', 'Text deleted.', { label: 'Undo', run: undo });
+  } else if (sel.kind === 'adjust') {
+    if (apply('Delete adjustment layer', (d) => ops.deleteAdjustments(d, [sel.id]))) toast('info', 'Adjustment layer deleted.', { label: 'Undo', run: undo });
+  } else if (sel.kind === 'transition') {
+    if (apply('Remove transition', (d) => ops.setTransition(d, sel.id, 0))) toast('info', 'Transition removed.', { label: 'Undo', run: undo });
   } else if (apply('Delete caption', (d) => ops.deleteCues(d, [sel.id]))) toast('info', 'Caption deleted.', { label: 'Undo', run: undo });
   select(null);
 }
+
+/** Timed-item kind of a selection (text, caption or adjustment layer), else null. */
+const timedKind = (sel: Selection): ops.TimedKind | null => (sel.kind === 'text' || sel.kind === 'caption' || sel.kind === 'adjust' ? sel.kind : null);
 
 export function removeGaps() {
   const sel = store.get().selection;
@@ -991,8 +1419,10 @@ export function nudgeSelection(delta: number) {
   const d = currentDoc();
   if (sel.kind === 'clip') apply('Nudge clip', (x) => ops.nudgeClip(x, sel.id, delta), `nudge:${sel.id}`);
   else {
-    const item = sel.kind === 'text' ? d.textOverlays.find((t) => t.id === sel.id) : d.captions.find((c) => c.id === sel.id);
-    if (item) apply('Move', (x) => ops.moveTimed(x, sel.kind === 'text' ? 'text' : 'caption', sel.id, item.startTicks + delta), `nudge:${sel.id}`);
+    const kind = timedKind(sel);
+    if (!kind) return;
+    const item = [...d.textOverlays, ...d.captions, ...d.adjustments].find((t) => t.id === sel.id);
+    if (item) apply('Move', (x) => ops.moveTimed(x, kind, sel.id, item.startTicks + delta), `nudge:${sel.id}`);
   }
 }
 
@@ -1004,7 +1434,10 @@ export function trimSelectionToPlayhead(edge: 'start' | 'end') {
   }
   const at = playhead();
   if (sel.kind === 'clip') apply(edge === 'start' ? 'Trim start' : 'Trim end', (d) => (edge === 'start' ? ops.trimClipStart(d, sel.id, at) : ops.trimClipEnd(d, sel.id, at)));
-  else apply(edge === 'start' ? 'Trim start' : 'Trim end', (d) => ops.trimTimed(d, sel.kind === 'text' ? 'text' : 'caption', sel.id, edge, at));
+  else {
+    const kind = timedKind(sel);
+    if (kind) apply(edge === 'start' ? 'Trim start' : 'Trim end', (d) => ops.trimTimed(d, kind, sel.id, edge, at));
+  }
 }
 
 export function reorderSelection(dir: -1 | 1) {
@@ -1262,18 +1695,111 @@ export function closeExport() {
   store.set({ exportOpen: false });
 }
 
-export async function startExport(outputPath: string, quality: QualityPreset): Promise<RenderJob | null> {
+/** 240–480 are GIF sizes; the rest are video sizes (short side in pixels). */
+export type ExportResolution = 'project' | 240 | 320 | 480 | 720 | 1080 | 1440 | 2160;
+export type EncoderChoice = 'auto' | 'software' | 'nvidia' | 'amd' | 'intel';
+
+export interface ExportOptions {
+  format: ExportFormat;
+  quality: QualityPreset;
+  resolution: ExportResolution;
+  /** 0 = the project rate. */
+  fps: number;
+  codec: 'h264' | 'hevc';
+  encoder: EncoderChoice;
+  /** Target bitrate (Mbit/s); null = the quality preset. */
+  bitrateMbps: number | null;
+  /** Timeline part to export (end exclusive); null = everything. */
+  range: { startTicks: number; endTicks: number } | null;
+}
+
+export const DEFAULT_EXPORT: ExportOptions = { format: 'mp4', quality: 'standard', resolution: 'project', fps: 0, codec: 'h264', encoder: 'auto', bitrateMbps: null, range: null };
+
+const ENCODER_NAMES: Record<Exclude<EncoderChoice, 'auto'>, Record<'h264' | 'hevc', string>> = {
+  software: { h264: 'libx264', hevc: 'libx265' },
+  nvidia: { h264: 'h264_nvenc', hevc: 'hevc_nvenc' },
+  amd: { h264: 'h264_amf', hevc: 'hevc_amf' },
+  intel: { h264: 'h264_qsv', hevc: 'hevc_qsv' },
+};
+
+/** Concrete FFmpeg encoder for a codec and choice: `auto` prefers a working GPU encoder. */
+export function resolveEncoder(codec: 'h264' | 'hevc', choice: EncoderChoice, support: EncoderSupport | null): string {
+  const works = (e: string) => !support || support.video.includes(e);
+  if (choice !== 'auto') return ENCODER_NAMES[choice][codec];
+  for (const c of ['nvidia', 'amd', 'intel'] as const) {
+    const e = ENCODER_NAMES[c][codec];
+    if (support?.video.includes(e)) return e;
+  }
+  return works(ENCODER_NAMES.software[codec]) ? ENCODER_NAMES.software[codec] : 'libx264';
+}
+
+/** Canvas size the export renders at. */
+export function exportSize(d: ProjectDoc, res: ExportResolution): { width: number; height: number } {
+  if (res === 'project') return { width: d.project.width, height: d.project.height };
+  return sizeForShortSide(d.project.aspect, res);
+}
+
+/** Typical H.264 bits per pixel per frame for each quality preset (HEVC needs about two thirds). */
+const TYPICAL_BPP: Record<QualityPreset, number> = { high: 0.12, standard: 0.075, draft: 0.04 };
+
+/** The bitrate (Mbit/s) the "Recommended" setting usually lands near, for a starting custom value. */
+export function recommendedMbps(d: ProjectDoc, o: Pick<ExportOptions, 'resolution' | 'fps' | 'codec'>): number {
+  const { width, height } = exportSize(d, o.resolution);
+  const bps = width * height * (o.fps || d.project.fps) * TYPICAL_BPP.standard * (o.codec === 'hevc' ? 0.65 : 1);
+  return Math.max(0.5, Math.round(bps / 5e5) / 2);
+}
+
+/** Rough size of an export in bytes (for the dialog; real files vary with the footage). */
+export function estimateExportBytes(d: ProjectDoc, o: ExportOptions): number {
+  const frames = o.range ? o.range.endTicks - o.range.startTicks : d.project.durationTicks;
+  const sec = frames / d.project.fps;
+  if (o.format === 'wav') return sec * 48000 * 2 * 2;
+  if (isAudioOnly(o.format)) return (sec * 192000) / 8;
+  const { width, height } = exportSize(d, o.resolution);
+  const fps = o.fps || d.project.fps;
+  if (o.format === 'gif') return width * height * fps * sec * 0.25;
+  const vbps = o.bitrateMbps !== null ? o.bitrateMbps * 1e6 : width * height * fps * TYPICAL_BPP[o.quality] * (o.codec === 'hevc' ? 0.65 : 1);
+  return ((vbps + 192000) * sec) / 8;
+}
+
+/** The project's captions as SubRip text; with a range, only the part in it, timed from its start. */
+export function captionsSrt(d: ProjectDoc, range: ExportOptions['range'] = null): string {
+  return writeSrt(cuesInRange(d.captions, range), d.project.fps);
+}
+
+/** Write the captions next to an export (the export dialog's Captions option). */
+export async function exportCaptionsTo(path: string, range: ExportOptions['range'] = null): Promise<void> {
+  await backend.writeText(path, captionsSrt(currentDoc(), range));
+}
+
+export async function loadEncoders(): Promise<EncoderSupport | null> {
+  const cur = store.get().encoders;
+  if (cur || !isDesktop()) return cur;
+  try {
+    const e = await backend.exportEncoders();
+    store.set({ encoders: e });
+    return e;
+  } catch {
+    return null;
+  }
+}
+
+export async function startExport(outputPath: string, options: QualityPreset | Partial<ExportOptions> = {}): Promise<RenderJob | null> {
+  const opts: ExportOptions = { ...DEFAULT_EXPORT, ...(typeof options === 'string' ? { quality: options } : options) };
   const d = currentDoc();
   if (!requireFfmpeg()) return null;
   const problems = exportProblems(d, offlineAssetIds());
+  if (opts.range && (opts.range.endTicks <= opts.range.startTicks || opts.range.endTicks > d.project.durationTicks)) problems.push('The export range is empty or runs past the end.');
+  if (opts.format === 'mp3' && store.get().encoders && !store.get().encoders!.mp3) problems.push('This FFmpeg build cannot write MP3. Choose WAV or M4A.');
   if (problems.length) {
     store.set({ export: { ...idleExport, phase: 'failed', note: problems.join(' '), errorKind: 'invalid' } });
     return null;
   }
   const startedAt = Date.now();
+  const audioOnly = isAudioOnly(opts.format);
   store.set({ export: { ...idleExport, phase: 'preparing', note: 'Preparing text and captions…', startedAt } });
   try {
-    const comp = buildComposition(d);
+    const comp = buildComposition(d, exportSize(d, opts.resolution));
     // Reversed clips export from a reversed copy of the original (built now if the cache lost it).
     const reversedPaths = new Map<string, string>();
     const needed = reversedAssetsNeeded(comp);
@@ -1281,13 +1807,30 @@ export async function startExport(outputPath: string, quality: QualityPreset): P
       store.set({ export: { ...idleExport, phase: 'preparing', note: `Preparing reversed clips (${i + 1} of ${needed.length})…`, startedAt } });
       reversedPaths.set(id, await startVariant(id, 'reverse'));
     }
-    store.set({ export: { ...idleExport, phase: 'preparing', note: 'Preparing text and captions…', startedAt } });
+    store.set({ export: { ...idleExport, phase: 'preparing', note: 'Preparing text, captions and masks…', startedAt } });
     const raster = new Map<string, RasterizedOverlay>();
-    for (const o of comp.overlays) raster.set(o.id, await rasterizeOverlay(o.spec));
-    const plan = buildRenderPlan(d, comp, raster, outputSettings(outputPath, quality), reversedPaths);
+    const masks = new Map<string, PlanImage>();
+    if (!audioOnly) {
+      for (const o of comp.overlays) raster.set(o.id, await rasterizeOverlay(o.spec));
+      // Masks are drawn by the same renderer the preview uses, at the size the export processes the clip.
+      for (const l of comp.video) if (l.effects?.mask) masks.set(l.clipId, { pngBase64: await rasterizeMask(l.effects.mask, l.size.w, l.size.h) });
+    }
+    const encoders = audioOnly ? null : await loadEncoders();
+    const output = outputSettings(outputPath, opts.quality, {
+      format: opts.format,
+      encoder: resolveEncoder(opts.codec, opts.encoder, encoders),
+      bitrateMbps: opts.bitrateMbps,
+      fps: opts.fps,
+      range: opts.range,
+    });
+    const plan = buildRenderPlan(d, comp, raster, output, reversedPaths, masks);
     const job: RenderJob = {
       id: newId('render'),
-      snapshot: { ...plan, overlays: plan.overlays.map(({ pngBase64: _b, ...o }) => o) },
+      snapshot: {
+        ...plan,
+        overlays: plan.overlays.map(({ pngBase64: _b, ...o }) => o),
+        video: plan.video.map((l) => (l.effects?.mask ? { ...l, effects: { ...l.effects, mask: { pngPath: 'mask' } } } : l)),
+      },
       state: 'running',
       progress: 0,
       error: null,
@@ -1332,25 +1875,38 @@ export interface VerificationCheck {
 export function verificationChecks(job: RenderJob): VerificationCheck[] {
   const v = job.verification;
   if (!v) return [];
-  const { fps, durationTicks, width, height } = job.snapshot;
-  const expected = durationTicks / fps;
+  const snap = job.snapshot;
+  const { width, height } = snap;
+  const fps = snap.output.fps || snap.fps;
+  const frames = exportFrameCount(snap);
+  const expected = frames / fps;
+  const audio: VerificationCheck = {
+    label: 'Audio duration',
+    expected: `${expected.toFixed(3)} s`,
+    actual: v.audioDurationSec !== null ? `${v.audioDurationSec.toFixed(3)} s` : 'no audio',
+    // AAC/MP3 frames are up to 1152 samples (24 ms at 48 kHz); allow one frame of padding.
+    ok: v.audioDurationSec !== null && Math.abs(v.audioDurationSec - expected) <= (snap.output.format === 'mp4' ? 0.0215 : 0.06),
+  };
+  if (isAudioOnly(snap.output.format)) {
+    return [audio, { label: 'Format', expected: snap.output.format.toUpperCase(), actual: v.audioCodec ?? '?', ok: !!v.audioCodec }];
+  }
+  const gif = snap.output.format === 'gif';
+  // ffprobe's average rate for a GIF comes from its centisecond delays (15 fps reads as 16.67);
+  // frames over duration is the rate a player shows.
+  const fileFps = gif && v.videoFrames && v.videoDurationSec ? v.videoFrames / v.videoDurationSec : v.fps;
   const checks: VerificationCheck[] = [
-    { label: 'Frames', expected: `${durationTicks}`, actual: `${v.videoFrames ?? '?'}`, ok: v.videoFrames === durationTicks },
+    { label: 'Frames', expected: `${frames}`, actual: `${v.videoFrames ?? '?'}`, ok: v.videoFrames === frames },
     {
       label: 'Video duration',
       expected: `${expected.toFixed(3)} s`,
       actual: v.videoDurationSec !== null ? `${v.videoDurationSec.toFixed(3)} s` : '?',
-      ok: v.videoDurationSec !== null && Math.abs(v.videoDurationSec - expected) <= 0.5 / fps,
+      // GIF frame delays are in hundredths of a second, so allow a frame's rounding.
+      ok: v.videoDurationSec !== null && Math.abs(v.videoDurationSec - expected) <= (gif ? 1 : 0.5) / fps,
     },
-    {
-      label: 'Audio duration',
-      expected: `${expected.toFixed(3)} s`,
-      actual: v.audioDurationSec !== null ? `${v.audioDurationSec.toFixed(3)} s` : 'no audio',
-      // AAC frames are 1024 samples (21.3 ms at 48 kHz); allow one frame of padding.
-      ok: v.audioDurationSec !== null && Math.abs(v.audioDurationSec - expected) <= 0.0215,
-    },
+    // A GIF has no sound.
+    ...(gif ? [] : [audio]),
     { label: 'Size', expected: `${width}×${height}`, actual: `${v.width}×${v.height}`, ok: v.width === width && v.height === height },
-    { label: 'Frame rate', expected: `${fps} fps`, actual: v.fps ? `${Math.round(v.fps * 100) / 100} fps` : '?', ok: !!v.fps && Math.abs(v.fps - fps) < 0.01 },
+    { label: 'Frame rate', expected: `${fps} fps`, actual: fileFps ? `${Math.round(fileFps * 100) / 100} fps` : '?', ok: !!fileFps && Math.abs(fileFps - fps) < (gif ? 0.2 : 0.01) },
   ];
   return checks;
 }
@@ -1513,7 +2069,33 @@ function exposeTestHooks() {
       pasteClipboard,
       duplicateSelection,
       startVariant,
+      loadLutTable,
+      toggleKeyframeAtPlayhead,
+      jumpToKeyframe,
+      startPicking,
+      pickKeyColorAt,
+      applyLookToTrack,
+      loadEncoders,
+      applyFilterToClip,
+      addAdjustmentAt,
+      applyTransitionToClip,
+      applyTransitionNearPlayhead,
+      savePreset,
+      deletePreset,
+      applyPreset,
+      applyLook,
+      applyLutTo,
+      lookTarget,
+      setPlayerView,
+      deleteSelection,
+      resetClipProps,
+      estimateExportBytes,
+      exportCaptionsTo,
+      verificationChecks,
+      openExport,
+      closeExport,
     },
+    lutTables,
     engine: () => engine,
     isDirty: () => isDirty(store.get()),
     serialize: () => {

@@ -1,6 +1,7 @@
 //! Tauri commands: a thin, validating bridge between the webview and `clipyard-core`.
 
-use clipyard_core::ffmpeg::{self, FfmpegTools};
+use clipyard_core::ffmpeg::{self, EncoderSupport, FfmpegTools};
+use clipyard_core::lut::{self, Lut};
 use clipyard_core::media::{self, MediaInfo};
 use clipyard_core::plan::RenderPlan;
 use clipyard_core::render::{self, RenderOutcome};
@@ -23,6 +24,7 @@ const MAX_THUMB_BATCH: usize = 1000;
 #[derive(Default)]
 pub struct AppState {
     tools: Mutex<Option<FfmpegTools>>,
+    encoders: Mutex<Option<EncoderSupport>>,
     jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     outputs: Mutex<HashSet<PathBuf>>,
 }
@@ -121,6 +123,31 @@ pub async fn ffmpeg_status(app: AppHandle, refresh: bool) -> Result<FfmpegTools,
     .map_err(|e| CoreError::Io(e.to_string()))?
 }
 
+/// Which export encoders work on this machine (probed once per FFmpeg, then cached).
+#[tauri::command]
+pub async fn export_encoders(app: AppHandle) -> Result<EncoderSupport, CoreError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(e) = app.state::<AppState>().encoders.lock().unwrap().clone() {
+            return Ok(e);
+        }
+        let t = tools(&app)?;
+        let found = ffmpeg::probe_encoders(&t);
+        *app.state::<AppState>().encoders.lock().unwrap() = Some(found.clone());
+        Ok(found)
+    })
+    .await
+    .map_err(|e| CoreError::Io(e.to_string()))?
+}
+
+/// Read a `.cube` LUT for the preview (the export reads the file again itself).
+#[tauri::command]
+pub async fn load_lut(path: String) -> Result<Lut, CoreError> {
+    require_ext(&path, &["cube"])?;
+    tauri::async_runtime::spawn_blocking(move || lut::load_cube(Path::new(&path)))
+        .await
+        .map_err(|e| CoreError::Io(e.to_string()))?
+}
+
 #[tauri::command]
 pub async fn set_ffmpeg_path(app: AppHandle, path: String) -> Result<FfmpegTools, CoreError> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -129,6 +156,7 @@ pub async fn set_ffmpeg_path(app: AppHandle, path: String) -> Result<FfmpegTools
         let text = serde_json::to_vec_pretty(&settings).unwrap_or_default();
         project_io::write_atomic(&settings_path(&app)?, &text, "save settings")?;
         *app.state::<AppState>().tools.lock().unwrap() = Some(found.clone());
+        *app.state::<AppState>().encoders.lock().unwrap() = None;
         Ok(found)
     })
     .await
@@ -437,6 +465,25 @@ pub fn read_text_file(path: String, max_bytes: u64) -> Result<String, CoreError>
 pub fn write_text_file(path: String, contents: String) -> Result<(), CoreError> {
     require_ext(&path, &["srt"])?;
     project_io::write_atomic(Path::new(&path), contents.as_bytes(), "save the captions file")
+}
+
+/// Which of these export destinations already exist (so the export dialog can ask before
+/// replacing them). Only export file types are checked.
+#[tauri::command]
+pub fn export_targets_exist(paths: Vec<String>) -> Result<Vec<bool>, CoreError> {
+    paths
+        .iter()
+        .map(|p| {
+            require_ext(p, &["mp4", "mp3", "wav", "m4a", "gif", "srt"])?;
+            Ok(Path::new(p).is_file())
+        })
+        .collect()
+}
+
+/// Whether a folder exists (the export dialog's "Export to" field).
+#[tauri::command]
+pub fn folder_exists(path: String) -> bool {
+    Path::new(&path).is_dir()
 }
 
 #[tauri::command]

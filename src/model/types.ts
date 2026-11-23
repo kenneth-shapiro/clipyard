@@ -15,7 +15,7 @@
 
 export type Ticks = number;
 
-export type AspectPreset = '9:16' | '16:9' | '1:1';
+export type AspectPreset = '9:16' | '16:9' | '1:1' | '4:5' | '4:3' | '3:4' | '21:9' | '2:1';
 export type AssetKind = 'video' | 'audio' | 'image';
 export type TrackKind = 'video' | 'audio';
 
@@ -97,6 +97,8 @@ export interface Transform {
   /** Mirror left–right / top–bottom (applied before rotation). */
   flipH: boolean;
   flipV: boolean;
+  /** Vertical ÷ horizontal scale (1 = uniform scale; otherwise the picture is stretched). */
+  stretch: number;
 }
 
 /**
@@ -116,6 +118,106 @@ export interface Transition {
 
 /** Noise reduction strength: off, light, medium, strong. */
 export type DenoiseLevel = 0 | 1 | 2 | 3;
+
+/** Properties that can be animated with keyframes. */
+export type KeyframeProp = 'x' | 'y' | 'scale' | 'rotation' | 'opacity' | 'volume';
+/** Curve from a keyframe to the next one: straight, or eased in and out. */
+export type KeyframeEase = 'linear' | 'smooth';
+
+export interface Keyframe {
+  /** Timeline frames from the clip start (may fall outside the clip after a trim; it still shapes the curve). */
+  t: number;
+  v: number;
+  ease: KeyframeEase;
+}
+
+/** Keyframes per property, sorted by `t`. An empty list means the property is not animated. */
+export type Keyframes = Record<KeyframeProp, Keyframe[]>;
+
+/**
+ * Colour adjustments, grouped like CapCut's Adjust tab: colour, lightness, effects. Values are −1..1
+ * (0 = unchanged) except `sharpen`, `clarity` and `fade`, 0..1. A negative vignette lightens the edges.
+ */
+export interface ColorAdjust {
+  temperature: number;
+  tint: number;
+  saturation: number;
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  brilliance: number;
+  sharpen: number;
+  clarity: number;
+  fade: number;
+  vignette: number;
+}
+
+/** A built-in filter (a named set of adjustments) applied at `intensity` (0..1). */
+export interface ClipFilter {
+  id: string;
+  intensity: number;
+}
+
+/** What fills the canvas behind a clip: nothing (the project background), a colour, or a blurred copy. */
+export interface ClipCanvas {
+  kind: 'none' | 'color' | 'blur';
+  color: string;
+  blur: 1 | 2 | 3;
+}
+
+/** An adjustment layer: colour changes applied to everything below it (all video) for its time range. */
+export interface AdjustmentItem {
+  id: string;
+  name: string;
+  startTicks: Ticks;
+  endTicks: Ticks;
+  filter: ClipFilter | null;
+  color: ColorAdjust;
+  lut: ClipLut | null;
+}
+
+/** A 3D LUT (.cube file) applied to the clip, blended with the original by `intensity` (0..1). */
+export interface ClipLut {
+  path: string;
+  name: string;
+  intensity: number;
+}
+
+/** Removes a background colour (green screen). `strength` and `softness` are 0..1. */
+export interface ChromaKey {
+  color: string;
+  strength: number;
+  softness: number;
+  /** Neutralise the key colour's glow on the subject's edges. */
+  despill: boolean;
+}
+
+export type MaskShape = 'linear' | 'mirror' | 'ellipse' | 'rectangle' | 'star' | 'heart' | 'text';
+
+/**
+ * A shape that keeps part of the picture. Position and size are fractions of the (cropped) picture;
+ * `linear` keeps everything below a line through the centre, `mirror` a band `height` thick, `text`
+ * the letters of `text` fitted into the width × height box.
+ */
+export interface Mask {
+  shape: MaskShape;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Degrees clockwise. */
+  rotation: number;
+  /** Edge softness 0..1. */
+  feather: number;
+  /** Corner rounding of a rectangle, 0..1. */
+  roundness: number;
+  invert: boolean;
+}
+
 
 export interface Clip {
   id: string;
@@ -159,6 +261,14 @@ export interface Clip {
    * previous clip by exactly `durationTicks` (it starts that many ticks before the previous clip ends).
    */
   transitionIn: Transition | null;
+  /** Animation of position, scale, rotation, opacity and volume. Animated properties ignore their static value. */
+  keyframes: Keyframes;
+  filter: ClipFilter | null;
+  color: ColorAdjust;
+  lut: ClipLut | null;
+  chromaKey: ChromaKey | null;
+  mask: Mask | null;
+  canvas: ClipCanvas;
 }
 
 export type TextAlign = 'left' | 'center' | 'right';
@@ -208,6 +318,7 @@ export interface ProjectDoc {
   textOverlays: TextOverlay[];
   captions: CaptionCue[];
   captionStyle: CaptionStyle;
+  adjustments: AdjustmentItem[];
 }
 
 export type RenderJobState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';

@@ -17,17 +17,40 @@ export function newId(prefix: string): string {
   return `${prefix}_${rand}${counter.toString(16).padStart(4, '0')}`;
 }
 
+/** Width : height of each canvas shape. */
+export const ASPECT_RATIOS: Record<AspectPreset, [number, number]> = {
+  '9:16': [9, 16],
+  '16:9': [16, 9],
+  '1:1': [1, 1],
+  '4:5': [4, 5],
+  '4:3': [4, 3],
+  '3:4': [3, 4],
+  '21:9': [21, 9],
+  '2:1': [2, 1],
+};
+
+/** Canvas shapes in the order the pickers show them, with what each is usually for. */
+export const ASPECTS: ReadonlyArray<{ value: AspectPreset; label: string; hint: string }> = [
+  { value: '9:16', label: '9:16', hint: 'TikTok, Reels, Shorts' },
+  { value: '16:9', label: '16:9', hint: 'YouTube, widescreen' },
+  { value: '1:1', label: '1:1', hint: 'Square posts' },
+  { value: '4:5', label: '4:5', hint: 'Instagram feed' },
+  { value: '3:4', label: '3:4', hint: 'Portrait' },
+  { value: '4:3', label: '4:3', hint: 'Classic TV' },
+  { value: '21:9', label: '21:9', hint: 'Cinematic' },
+  { value: '2:1', label: '2:1', hint: 'Wide banner' },
+];
+
+const even = (v: number) => 2 * Math.round(v / 2);
+
+/** Canvas size for a shape whose short side is `short` pixels (both sides even). */
+export function sizeForShortSide(aspect: AspectPreset, short: number): { width: number; height: number } {
+  const [a, b] = ASPECT_RATIOS[aspect];
+  return a <= b ? { width: short, height: even((short * b) / a) } : { width: even((short * a) / b), height: short };
+}
+
 export function dimensionsFor(aspect: AspectPreset, res: ResolutionPreset): { width: number; height: number } {
-  const short = res === '1080p' ? 1080 : 720;
-  const long = res === '1080p' ? 1920 : 1280;
-  switch (aspect) {
-    case '9:16':
-      return { width: short, height: long };
-    case '16:9':
-      return { width: long, height: short };
-    case '1:1':
-      return { width: short, height: short };
-  }
+  return sizeForShortSide(aspect, res === '1080p' ? 1080 : 720);
 }
 
 export function resolutionOf(doc: ProjectDoc): ResolutionPreset {
@@ -83,5 +106,6 @@ export function createDoc(opts: NewProjectOptions): ProjectDoc {
     textOverlays: [],
     captions: [],
     captionStyle: defaultCaptionStyle(height),
+    adjustments: [],
   };
 }

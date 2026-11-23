@@ -26,8 +26,17 @@ pub struct Progress {
 
 /// Run ffmpeg with `args`, reporting `-progress` blocks, until it exits or `cancel` becomes true.
 /// On success returns the error lines FFmpeg printed anyway (non-fatal decode problems).
-pub fn run_ffmpeg(tools: &FfmpegTools, args: &[OsString], cancel: &AtomicBool, mut on_progress: impl FnMut(&Progress)) -> CoreResult<Vec<String>> {
-    let mut child = command(&tools.ffmpeg)
+pub fn run_ffmpeg(tools: &FfmpegTools, args: &[OsString], cancel: &AtomicBool, on_progress: impl FnMut(&Progress)) -> CoreResult<Vec<String>> {
+    run_ffmpeg_in(tools, args, None, cancel, on_progress)
+}
+
+/// `run_ffmpeg` with a working folder (relative file names in the filter graph resolve there).
+pub fn run_ffmpeg_in(tools: &FfmpegTools, args: &[OsString], cwd: Option<&Path>, cancel: &AtomicBool, mut on_progress: impl FnMut(&Progress)) -> CoreResult<Vec<String>> {
+    let mut cmd = command(&tools.ffmpeg);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
         .args(["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-stats_period", "0.25"])
         .args(args)
         .stdout(Stdio::piped())
@@ -163,6 +172,11 @@ pub fn parse_rate(s: &str) -> Option<f64> {
 
 /// Inspect a finished file with ffprobe (an independent reader) to confirm what was written.
 pub fn verify_output(tools: &FfmpegTools, path: &Path) -> CoreResult<Verification> {
+    verify_file(tools, path, true)
+}
+
+/// `verify_output`, optionally for a sound-only file (no video stream expected).
+pub fn verify_file(tools: &FfmpegTools, path: &Path, expect_video: bool) -> CoreResult<Verification> {
     let out = command(&tools.ffprobe)
         .args(["-v", "error", "-count_packets", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(path)
@@ -178,18 +192,38 @@ pub fn verify_output(tools: &FfmpegTools, path: &Path) -> CoreResult<Verificatio
     let streams = v["streams"].as_array().cloned().unwrap_or_default();
     let vs = streams.iter().find(|s| s["codec_type"] == "video");
     let au = streams.iter().find(|s| s["codec_type"] == "audio");
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let audio_duration_sec = au.and_then(|a| num(&a["duration"])).or_else(|| if expect_video { None } else { num(&v["format"]["duration"]) });
+    let audio_codec = au.and_then(|a| a["codec_name"].as_str().map(String::from));
+    if !expect_video {
+        if au.is_none() {
+            return Err(CoreError::Render("The exported file has no sound stream.".into()));
+        }
+        return Ok(Verification {
+            duration_sec: num(&v["format"]["duration"]).unwrap_or(0.0),
+            video_duration_sec: None,
+            audio_duration_sec,
+            video_frames: None,
+            width: 0,
+            height: 0,
+            fps: None,
+            video_codec: String::new(),
+            audio_codec,
+            size_bytes,
+        });
+    }
     let vs = vs.ok_or_else(|| CoreError::Render("The exported file has no video stream.".into()))?;
     Ok(Verification {
         duration_sec: num(&v["format"]["duration"]).unwrap_or(0.0),
         video_duration_sec: num(&vs["duration"]),
-        audio_duration_sec: au.and_then(|a| num(&a["duration"])),
+        audio_duration_sec,
         video_frames: num(&vs["nb_read_packets"]).map(|f| f as u64),
         width: vs["width"].as_u64().unwrap_or(0) as u32,
         height: vs["height"].as_u64().unwrap_or(0) as u32,
         fps: vs["avg_frame_rate"].as_str().and_then(parse_rate),
         video_codec: vs["codec_name"].as_str().unwrap_or("unknown").to_string(),
-        audio_codec: au.and_then(|a| a["codec_name"].as_str().map(String::from)),
-        size_bytes: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        audio_codec,
+        size_bytes,
     })
 }
 
@@ -207,7 +241,18 @@ pub struct RenderOutcome {
 /// `out.mp4` → `out.clipyard-partial.mp4` in the same folder (so the final rename is atomic).
 pub fn partial_path(out: &Path) -> PathBuf {
     let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "export".into());
-    out.with_file_name(format!("{stem}.clipyard-partial.mp4"))
+    let ext = out.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "mp4".into());
+    out.with_file_name(format!("{stem}.clipyard-partial.{ext}"))
+}
+
+fn decode_png(b64: &str, what: &str) -> CoreResult<Vec<u8>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|_| CoreError::Invalid(format!("A {what} image was corrupted.")))?;
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err(CoreError::Invalid(format!("A {what} image is not a PNG.")));
+    }
+    Ok(bytes)
 }
 
 /// Render a plan to its output path. `work_dir` holds temporary files (overlay PNGs, filter script)
@@ -225,15 +270,27 @@ pub fn render(tools: &FfmpegTools, plan: &RenderPlan, work_dir: &Path, cancel: &
     if !out_dir.is_dir() {
         return Err(CoreError::NotFound(format!("The export folder {} doesn't exist.", out_dir.display())));
     }
-    let media = plan.video.iter().filter(|l| l.kind != "solid").map(|l| &l.path).chain(plan.audio.iter().map(|l| &l.path));
+    let media = plan.video.iter().filter(|l| l.kind != "solid" && l.kind != "color").map(|l| &l.path).chain(plan.audio.iter().map(|l| &l.path));
     for p in media {
         if !Path::new(p).is_file() {
             return Err(CoreError::NotFound(format!("A source file is missing: {p}. Relink it and try again.")));
         }
     }
-    let duration_sec = plan.duration_ticks as f64 / plan.fps as f64;
-    let needed = disk::estimate_export_bytes(plan.width, plan.height, plan.fps, duration_sec, plan.output.crf, plan.output.audio_bitrate_k);
-    disk::ensure_space(&out_dir, needed, "export this video")?;
+    let (s, e) = plan.span();
+    let duration_sec = (e - s) as f64 / plan.fps as f64;
+    let audio_only = plan.output.audio_only();
+    let needed = if audio_only {
+        let kbps = if plan.output.format == "wav" { 1536 } else { plan.output.audio_bitrate_k };
+        (kbps as f64 * 1000.0 / 8.0 * duration_sec * 1.25) as u64 + 4 * 1024 * 1024
+    } else if plan.output.is_gif() {
+        // Generous: a GIF frame is at most about one byte per pixel.
+        plan.width as u64 * plan.height as u64 * plan.out_frames() + 4 * 1024 * 1024
+    } else if let Some(mbps) = plan.output.bitrate_mbps {
+        ((mbps * 1.5 * 1e6 + plan.output.audio_bitrate_k as f64 * 1000.0) / 8.0 * duration_sec * 1.25) as u64 + 16 * 1024 * 1024
+    } else {
+        disk::estimate_export_bytes(plan.width, plan.height, plan.out_fps(), duration_sec, plan.output.crf, plan.output.audio_bitrate_k)
+    };
+    disk::ensure_space(&out_dir, needed, if audio_only { "export this sound" } else { "export this video" })?;
 
     std::fs::create_dir_all(work_dir).map_err(|e| CoreError::from_io(&e, "create a temporary folder"))?;
     let result = (|| {
@@ -242,32 +299,70 @@ pub fn render(tools: &FfmpegTools, plan: &RenderPlan, work_dir: &Path, cancel: &
             if let Some(p) = &o.png_path {
                 pngs.push(PathBuf::from(p));
             } else if let Some(b64) = &o.png_base64 {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(b64.as_bytes())
-                    .map_err(|_| CoreError::Invalid("A text overlay image was corrupted.".into()))?;
-                if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-                    return Err(CoreError::Invalid("A text overlay image is not a PNG.".into()));
-                }
                 let p = work_dir.join(format!("overlay_{i:04}.png"));
-                std::fs::write(&p, bytes).map_err(|e| CoreError::from_io(&e, "write temporary overlay images"))?;
+                std::fs::write(&p, decode_png(b64, "text overlay")?).map_err(|e| CoreError::from_io(&e, "write temporary overlay images"))?;
                 pngs.push(p);
             } else {
                 return Err(CoreError::Invalid("A text overlay has no image.".into()));
             }
         }
+        // Masks (PNG from the UI's mask renderer) and LUTs (baked with their intensity) per video layer.
+        let mut masks = Vec::with_capacity(plan.video.len());
+        let mut luts = Vec::with_capacity(plan.video.len());
+        for (i, l) in plan.video.iter().enumerate() {
+            let fx = l.effects.as_ref();
+            masks.push(match fx.and_then(|e| e.mask.as_ref()) {
+                Some(m) => Some(match (&m.png_path, &m.png_base64) {
+                    (Some(p), _) => PathBuf::from(p),
+                    (None, Some(b64)) => {
+                        let p = work_dir.join(format!("mask_{i:04}.png"));
+                        std::fs::write(&p, decode_png(b64, "mask")?).map_err(|e| CoreError::from_io(&e, "write temporary mask images"))?;
+                        p
+                    }
+                    _ => return Err(CoreError::Invalid("A mask has no image.".into())),
+                }),
+                None => None,
+            });
+            luts.push(match fx.and_then(|e| e.lut.as_ref()) {
+                Some(lut) => {
+                    let table = crate::lut::load_cube(Path::new(&lut.path))?;
+                    let name = format!("lut_{i:04}.cube");
+                    std::fs::write(work_dir.join(&name), crate::lut::baked_cube(&table, lut.intensity)).map_err(|e| CoreError::from_io(&e, "write a temporary LUT"))?;
+                    Some(name)
+                }
+                None => None,
+            });
+        }
+        let mut adjust_luts = Vec::with_capacity(plan.adjust.len());
+        for (j, a) in plan.adjust.iter().enumerate() {
+            adjust_luts.push(match &a.effects.lut {
+                Some(lut) => {
+                    let table = crate::lut::load_cube(Path::new(&lut.path))?;
+                    let name = format!("adjust_lut_{j:04}.cube");
+                    std::fs::write(work_dir.join(&name), crate::lut::baked_cube(&table, lut.intensity)).map_err(|e| CoreError::from_io(&e, "write a temporary LUT"))?;
+                    Some(name)
+                }
+                None => None,
+            });
+        }
         let partial = partial_path(&out);
         let graph_path = work_dir.join("graph.txt");
-        let compiled = filtergraph::compile(plan, tools, &pngs, &graph_path, &partial);
+        let prep = filtergraph::Prepared { overlay_pngs: &pngs, masks: &masks, luts: &luts, adjust_luts: &adjust_luts };
+        let compiled = filtergraph::compile(plan, tools, &prep, &graph_path, &partial);
         std::fs::write(&graph_path, &compiled.graph).map_err(|e| CoreError::from_io(&e, "write the render script"))?;
-        let total = plan.duration_ticks.max(1) as f64;
-        let warnings = match run_ffmpeg(tools, &compiled.args, cancel, |p| on_progress((p.frame as f64 / total).clamp(0.0, 1.0))) {
+        let total = if audio_only { duration_sec.max(1e-3) } else { plan.out_frames().max(1) as f64 };
+        let progress = |p: &Progress| {
+            let done = if audio_only { p.out_time_sec / total } else { p.frame as f64 / total };
+            on_progress(done.clamp(0.0, 1.0))
+        };
+        let warnings = match run_ffmpeg_in(tools, &compiled.args, Some(work_dir), cancel, progress) {
             Ok(w) => w.into_iter().take(10).map(|l| l.chars().take(240).collect()).collect::<Vec<String>>(),
             Err(e) => {
                 let _ = std::fs::remove_file(&partial);
                 return Err(e);
             }
         };
-        let verification = match verify_output(tools, &partial) {
+        let verification = match verify_file(tools, &partial, !audio_only) {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_file(&partial);
@@ -281,7 +376,7 @@ pub fn render(tools: &FfmpegTools, plan: &RenderPlan, work_dir: &Path, cancel: &
         on_progress(1.0);
         Ok(RenderOutcome {
             output_path: out.to_string_lossy().to_string(),
-            encoder: tools.video_encoder.clone(),
+            encoder: compiled.encoder.clone(),
             elapsed_sec: started.elapsed().as_secs_f64(),
             verification,
             warnings,

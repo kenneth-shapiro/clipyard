@@ -12,16 +12,22 @@ other video editor.
 
 | Area | Implemented |
 | --- | --- |
-| Import & setup | Video, audio and image import (dialog, drag-and-drop onto the window); probing of duration, size, codec, frame rate; SHA-256 fingerprint; poster thumbnails, filmstrips and waveforms; automatic **low-res H.264 preview copies** for >1080p or browser-unplayable footage (originals are never modified); 9:16, 16:9 and 1:1 projects at 1080p/720p and 24/25/30/60 fps |
+| Import & setup | Video, audio and image import (dialog, drag-and-drop onto the window); probing of duration, size, codec, frame rate; SHA-256 fingerprint; poster thumbnails, filmstrips and waveforms; automatic **low-res H.264 preview copies** for >1080p or browser-unplayable footage (originals are never modified); projects in **9:16, 16:9, 1:1, 4:5, 3:4, 4:3, 21:9 and 2:1** at 1080p/720p and 24/25/30/60 fps |
 | Timeline | Video, overlay and audio tracks; place clips (button, or drag from the bin); trim with handles or Q/W; exact source in/out entry; split at playhead; move/reorder (drag or Ctrl+←/→), move between tracks; delete, ripple delete, remove gaps; **copy, cut, paste at the playhead and duplicate** (clips and text); visible snapping to edit points and playhead; zoomable ruler; per-clip and per-track mute; undo/redo (200 steps, drags coalesce into one step). All timeline positions are integer frame ticks. |
 | Speed & time | **Speed 0.1×–10×** (keeps the original pitch by default, or lets it follow); later clips on the track move with the length change. **Reverse** (built from the original as a reversed copy in the background, with progress). **Freeze frame** at the playhead (3 s, adjustable). Source durations and timeline durations are shown side by side. |
 | Composition | Crop, position, scale, Fit/Fill; **opacity, rotation, mirror/flip, picture fade in/out**; canvas background; editable text overlays (size, colour, bold, alignment, backing box, timing). **Transitions** on any cut where clips touch: dissolve, dip to black, dip to white, slide, push and wipe (with direction and length, plus "apply to all cuts"); audio crossfades with them. Preview and export are both generated from the same `Composition` model, including FFmpeg's own pixel rounding. |
+| Keyframes | **Position, scale, rotation, opacity and volume** animate with keyframes: **◀ ◆ ▶** next to each property in the inspector jump to the previous keyframe, add or remove one at the playhead, and jump to the next; once a property is animated, changing its value (slider, number box or dragging on the canvas) sets a keyframe there. Linear or ease-in-and-out curves, keyframe marks on timeline clips (click to jump). Keyframes stay attached to the picture through trims, splits and speed changes; a freeze frame holds the animated values of its frame. |
+| Left panel | Six sections: Media, Text, Captions, **Transitions** (15 animated previews: dissolve, dips, and slide/push/wipe in four directions), **Filters** (14 built-in looks with thumbnails rendered by the export's own colour maths) and **Adjustment** (custom adjustment layer, **My presets**, and a **LUT library** kept between projects). Click an item to apply it — to the selected clip or adjustment layer, the cut nearest the playhead, or a new adjustment layer at the playhead — or drag it onto a clip, a cut or an empty spot on the timeline. |
+| Clip panel | CapCut's layout: **Video** (Basic / Remove BG / Mask), **Audio**, **Speed**, **Adjust**. Basic: scale with a **Uniform scale** switch (Scale X / Scale Y), **position in pixels** from the centre, rotation box and **dial**, six **align** buttons, Fit/Fill, mirror/flip, opacity, canvas and crop, each section with a reset button. Speed: an editable **Duration** box and **Change audio pitch**. Audio fades are sliders in seconds. Transitions and adjustment layers have their own inspector. |
+| Colour & looks | **Adjust** tab in CapCut's groups — Colour (temp, tint, saturation), Lightness (exposure, contrast, highlight, shadow, **whites, blacks, brilliance**) and Effects (**sharpen, clarity, fade**, and a vignette that darkens or lightens) — plus a filter with intensity, a **LUT menu** (.cube, 3D, up to 65³) with intensity, **Save as preset** and "Apply to all clips on this track". **Adjustment layers** on their own timeline lane grade everything below them for their time range. |
+| Cutout & canvas | **Remove BG**: chroma key with an eyedropper on the preview, strength, edge softness and green/blue spill removal. **Mask**: an "Add mask" gallery (line, mirror, circle, rectangle, star, heart, text) with **on-canvas handles** to move, resize, rotate and feather, plus round corners and invert — masks follow the clip as it moves. **Canvas** per clip: none, a **colour**, or a **blur** (light/medium/strong) behind clips that don't cover the frame, also for a whole track. |
+| Player | Rotated selection box with a **rotate handle**, **snapping** to the canvas edges, centre and guides (Alt to move freely), **rulers and guides** (drag a guide out of a ruler, drag it off to remove it), a **safe zone** overlay, zoom (Fit, 25–200%) and a **Performance** quality that draws the preview at half resolution. |
 | Captions & sound | SRT import (tolerant, markup-stripped, untrusted text drawn not interpreted), editable wording/timing in the inspector or on the timeline, caption style, burn-in toggle, SRT export. **Detach a video's sound** onto an audio track (and re-attach it); volume in dB from silent to **+12 dB**; **loudness normalisation** to −14 LUFS; **noise reduction** (light/medium/strong, previewed from a cleaned-up copy); fade in/out; "End with the video". |
-| Export | MP4 · H.264 + AAC with progress, ETA, cancellation, disk-space pre-check, temp-file-then-rename (no half-written files), error classification with recovery hints, and automatic read-back verification (frames, video/audio duration, size, fps) shown next to the project's values. "Play in system player" and "Show in folder" open the result outside Clipyard. |
+| Export | One dialog with a **name and folder** and four parts you can tick together: **Video** (MP4 in H.264 or HEVC; **720p, 1080p, 2K or 4K**, rendered at that size so text stays sharp; 24/25/30/50/60 fps; bit rate Recommended / Higher / Lower / Custom), **Audio** (MP3, WAV or M4A), **GIF** (small/medium/large at 10/15/20 fps) and **Captions** (.srt) — with a **size estimate**. Under Advanced: the encoder — CPU (x264/x265) or the **graphics card** (NVIDIA NVENC, AMD AMF, Intel Quick Sync; Clipyard test-encodes once to see which actually work; "Automatic" picks a working one) — and **export just part of the timeline**. Every export has progress, ETA, cancellation, disk-space pre-check, temp-file-then-rename (no half-written files), error classification with recovery hints, and automatic read-back verification (frames, video/audio duration, size, fps) shown next to the project's values. "Play in system player" and "Show in folder" open the result outside Clipyard. |
 | Persistence | Versioned `.clipyard` JSON project (references only — absolute + relative path + hash, never media bytes); atomic saves; autosave/crash recovery; missing-media detection on open (auto-finds media moved next to the project), relink with content-hash check; export blocked while media is offline; thumbnails, filmstrips and waveforms rebuilt automatically when the cache was cleared or the project came from another computer; recent projects. |
 | Sample content | "Open sample project" synthesises original footage, music and captions locally with FFmpeg test sources into its own folder (`%APPDATA%\app.clipyard.editor\samples`). The sample project is badged and kept apart from user projects. |
 
-Not included by design: cloud sharing, licensed music, AI features/automatic transcription, colour grading, mobile editing.
+Not included (yet): automatic transcription, automatic background removal (without a green screen), text animations and richer text styling (planned next); cloud sharing, licensed music and templates, advanced colour grading (wheels, curves, scopes) and mobile editing are out of scope.
 
 ## Requirements
 
@@ -81,10 +87,15 @@ npm run app:bundle
 
 ## Output format and media engine
 
-- **Container/codecs:** MP4, H.264 High profile via **libx264** (`yuv420p`, constant frame rate at the
-  project rate, CRF 18/21/28 for High/Standard/Draft), **AAC-LC** 48 kHz stereo (192 kbps, 128 for
-  Draft), `+faststart` for streaming. If the installed FFmpeg lacks libx264, Clipyard falls back to
+- **Container/codecs:** MP4 with H.264 High profile (**libx264**, CRF 18/21/28 for High/Standard/Draft)
+  or HEVC (**libx265**, tagged `hvc1`), or the GPU encoders `h264/hevc_nvenc`, `_amf` and `_qsv` at
+  matching quality levels or a target bitrate; `yuv420p` at a constant frame rate; **AAC-LC** 48 kHz
+  stereo (192 kbps, 128 for Draft), `+faststart` for streaming. Sound-only exports are MP3
+  (libmp3lame), 16-bit WAV or AAC in M4A. If the installed FFmpeg lacks libx264, Clipyard falls back to
   MPEG-4 Part 2 (`mpeg4`) and says so on the start screen and in the export dialog.
+- **Resolution, frame rate and range:** the composition is rebuilt at the export size (text scales
+  with it); a different frame rate drops or repeats frames from the project rate and is trimmed to an
+  exact frame count; a range export trims the finished picture and sound to exact frames and samples.
 - **Engine:** an external FFmpeg installation driven as a separate process. Clipyard contains no codec
   code and does not distribute FFmpeg. The recommended gyan.dev builds are GPL-licensed because they
   include libx264; check the licence of whatever build you install before redistributing it.
@@ -97,6 +108,24 @@ npm run app:bundle
   fades are `fade`/`colorchannelmixer` factors, rotation is `rotate` into an even-sized box, slide and
   push are `overlay` position expressions, a wipe crops a padded frame, a dip is a colour layer, all
   driven by the same smoothstep of the frame number. Noise reduction is FFmpeg's `afftdn`.
+- **Keyframes** compile to the same piecewise curve on both sides (`keyframeValue` in
+  `src/model/keyframes.ts` ↔ `kf_expr` in `filtergraph.rs`): position is an `overlay` expression,
+  rotation a per-frame `rotate` angle, scale a per-frame `scale` (`eval=frame`) of a picture processed
+  once at its largest size, opacity a `colorchannelmixer` driven by `sendcmd`, volume a per-frame
+  `volume` expression.
+- **Looks, keys and masks** (`src/model/look.ts`): chroma key is `chromakey` on a BT.601 copy made from
+  the RGB picture (only its alpha is merged back), spill removal `despill`, LUTs `lut3d` (trilinear,
+  with the intensity baked into a temporary table), white balance and saturation `colorchannelmixer`,
+  the tone curve `lutrgb` (exposure, contrast, highlights, shadows, whites, blacks, brilliance, fade),
+  sharpen and clarity `unsharp` on the luma (5×5 and 13×13), and the vignette a multiply against
+  `cos(a·d)⁴` — or a screen with its inverse to lighten (FFmpeg's `vignette` filter drops
+  transparency). Filters are sets of these same adjustments, so they need nothing extra. Adjustment
+  layers run the same steps on the finished picture with `enable` set to their frames; the RGB
+  conversion around them uses accurate rounding, because swscale's default round trip darkens every
+  frame by about half a level. The preview runs the same steps in one WebGL2 shader
+  (`src/render/effectsGL.ts`), quantising to 8 bits between steps the way FFmpeg's filters do. Masks are
+  drawn by one shared renderer (`src/render/maskRaster.ts`) — on screen for the preview, as a PNG for
+  FFmpeg's `maskedmerge`. Blurred backgrounds are shrink → Gaussian blur → enlarge on both sides.
 - **Derived copies:** reversed clips play from a reversed copy of the whole original (built in 2 s
   chunks so long files never have to fit in memory, one AAC encode, H.264 CRF 16), and noise
   reduction previews from an `afftdn`-processed copy of the sound. Both live in the cache, named by
@@ -112,13 +141,14 @@ src/model/        UI-independent timeline model (pure TypeScript, unit-tested)
   ops.ts          every edit as a pure function (throws EditError with a user message)
   history.ts      undo/redo        srt.ts  SubRip parse/write      ticks.ts  frame-tick math
   composition.ts  what is seen/heard at each frame — shared by preview and export
+  keyframes.ts    keyframe curves        look.ts  colour / key / vignette maths
   renderPlan.ts   frozen export instructions compiled from the composition
   projectFile.ts  versioned file format, validation (zod), migrations, relative paths
-src/render/       canvas preview engine + the shared text rasteriser
-src/state/        editor store (history, autosave, import, proxies, export jobs)
-src/ui/           React components (media bin, preview, inspector, timeline, dialogs)
+src/render/       canvas preview engine, WebGL2 effects pass, shared text and mask renderers
+src/state/        editor store (history, autosave, import, proxies, LUTs, export jobs)
+src/ui/           React components (media bin, preview, inspector tabs, timeline, dialogs)
 crates/clipyard-core/   Rust orchestration, no Tauri dependency
-  ffmpeg.rs  media.rs  plan.rs  filtergraph.rs  render.rs  project_io.rs  samples.rs  analysis.rs
+  ffmpeg.rs  media.rs  plan.rs  filtergraph.rs  render.rs  lut.rs  project_io.rs  samples.rs  analysis.rs
   src/bin/clipyard-cli.rs   headless probe/render/verify/sync tools
 src-tauri/        Tauri shell: validating commands, asset-protocol scoping, dialogs
 ```
@@ -132,15 +162,23 @@ written.
 ## Tests and acceptance results
 
 ```powershell
-npm test                                   # 40 model tests (edits, speed/reverse/freeze, transitions, undo, SRT, file format, render plan)
-cargo test -p clipyard-core                # 10 unit tests + end-to-end test against real FFmpeg
-npm run app:build:test                     # test build for the next two commands
+npm test                                   # 68 model tests (edits, keyframes, looks, adjustment layers, file format, render plan …)
+cargo test -p clipyard-core                # 18 unit tests + end-to-end test against real FFmpeg
+npm run app:build:test                     # test build for the next four commands
 node --experimental-websocket scripts/app-acceptance.mjs <clipyard.exe> <work-dir> <clipyard-cli.exe>
 node --experimental-websocket scripts/app-editing.mjs <clipyard.exe> <work-dir> <clipyard-cli.exe>
+node --experimental-websocket scripts/app-batchA.mjs <clipyard.exe> <work-dir> <clipyard-cli.exe>
+node --experimental-websocket scripts/app-panels.mjs <clipyard.exe> <work-dir> <clipyard-cli.exe>
 ```
 
-The last two commands drive the **real desktop app** through the WebView2 DevTools protocol, calling the
-same store actions the UI buttons call. They need the test build (`npm run app:build:test`); a regular
+The end-to-end Rust test renders, through FFmpeg, a keyframed clip (position, scale, rotation,
+opacity) being wiped in, a keyed and graded clip with a LUT, vignette and mask, a blurred background,
+volume keyframes, an adjustment layer, a colour canvas, a range at 60 fps in HEVC, a GIF and
+MP3/WAV/M4A sound-only files, and checks each result.
+
+The last four commands drive the **real desktop app** through the WebView2 DevTools protocol, calling the
+same store actions the UI buttons call (`app-panels.mjs` also clicks the panels and makes real pointer
+drags). They need the test build (`npm run app:build:test`); a regular
 build has no automation hooks and the scripts say so. `app-editing.mjs` builds an edit with every
 editing feature (detached sound, 2× speed, reverse, freeze frame, push/wipe/dip, rotation, mirror,
 opacity, picture fade, +6 dB, noise reduction, normalisation, copy/paste), exports it, checks it with
@@ -170,7 +208,11 @@ passing on the test build) on this machine (Windows 11, FFmpeg 9.0.2):
 | Proxies | 1440p source gets a 540p preview copy with identical duration; original bytes unchanged |
 | Keyboard | frame step, ±1 s, Home, split (S), undo (Ctrl+Z), next edit (↓) |
 | Editing features (`app-editing.mjs`, 15 of 15 passing) | detach/re-attach sound; reversed copy built and used; freeze frame at the playhead; push, wipe and dip on the cuts; +6 dB, noise reduction and normalisation (measured −22.2 LUFS, set +8.2 dB); copy/paste/duplicate; the export of all of it has exact frames and durations, passes ffprobe, and keeps A/V in sync at 2× with detached sound (max 14 ms) |
-| Preview vs export, pixel by pixel | mid-push, rotated + mirrored + reversed, mid-wipe, freeze + dip and picture fade-out frames: mean difference 1.8–6.3 of 255, at most 0.4% of pixels noticeably different |
+| Preview vs export, pixel by pixel | mid-push, rotated + mirrored + reversed, mid-wipe, freeze + dip and picture fade-out frames: mean difference 2.1–6.5 of 255, at most 0.7% of pixels noticeably different |
+| Batch A features (`app-batchA.mjs`, 17 of 17 passing) | keyframes via the ◆ button and edits at the playhead, curves and keyframe navigation; a 3×3×3 LUT loaded and applied; the eyedropper picks the green from the preview; inspector tabs (Video / Audio / Speed / Adjust, with Basic / Remove BG / Mask) and ◀ ◆ ▶ keyframe controls; export of everything with exact frames; the key keeps the grey subject and removes the green; a 1080p / 60 fps HEVC range export on the graphics card (hevc_nvenc, 240 frames); an MP3 sound-only export; save → reopen keeps all 12 keyframes, the look, key and mask |
+| Batch A preview vs export | keyframed scale/position/rotation/opacity over a blurred background (start, middle, end), a graded + LUT + vignette clip under a keyed, masked clip, a wipe into an animated clip: mean difference 2.8–4.3 of 255, at most 1.9% of pixels noticeably different |
+| Panels & canvas (`app-panels.mjs`, 24 of 24 passing) | six left-panel sections; a transition clicked onto the cut nearest the playhead and another **dragged** onto a cut; 14 filter thumbnails; a filter clicked onto the selected clip, clicked with nothing selected (adds a filter layer at the playhead) and **dragged** onto a clip; a custom adjustment layer with its own inspector; a saved preset applied with one click, deleted and restored with Undo; pixel position (Y up), align, Scale X/Y, rotation box and dial, section reset; the mask gallery and **dragging the mask's centre handle**; Duration box, Change audio pitch, fades in seconds; rulers with a **guide dragged out**, safe zone, 50% zoom, half-resolution preview; **snapping** to the centre (and not with Alt), the **rotate handle**; the export dialog writing MP4 + GIF (135 frames at 15 fps) + SRT together with every check matching; nothing truncated or cut off at 1100, 1280 and 1440 px; save → reopen keeps adjustment layers, filters, canvas and masks |
+| Panels & canvas preview vs export | colour canvas behind a scaled clip with a filter and a filter layer, Noir + whites/blacks/brilliance/fade/sharpen/clarity + a lightening vignette, a push under a filter layer, a dip to black, a grey adjustment layer over a star-masked clip, the star mask alone: mean difference 0.4–7.0 of 255, at most 0.9% of pixels noticeably different |
 | Native dialogs, by hand (mouse and keyboard on the real windows) | Import media, Save project as, Open project, export Save as and Relink pickers all work; relinking a moved file updates both the absolute and the relative path in the saved project |
 | Separate player, by hand | the sample export (255 frames, 8.5 s, 1080×1920) opened from "Play in system player" plays start to finish in Windows Media Player with the title, captions and crossfade intact (`docs/media-player-title.jpg`, `docs/media-player-meadow.jpg`) |
 
@@ -204,7 +246,18 @@ keyboard or inspector alternative.
 - Reversing builds a high-quality reversed copy of the whole media file in the cache; long or
   high-resolution files take a while and need disk space (shown as progress, cancellable).
 - Detached sound moves independently of its video (no linked moving); re-attach to put it back.
-- No keyframes, speed curves or colour management yet. Untagged sources can show slightly different
-  colours in the preview than in the export.
-- Animated GIF and TIFF are not supported; anamorphic (non-square-pixel) video is treated as square.
+- Keyframes cover position, scale, rotation, opacity and volume; colour adjustments, masks and the
+  key are not animatable yet, and there are no speed curves. Masks have no brush or pen shape.
+- Scale X / Scale Y: the height ratio (stretch) is one fixed value, so with animated scale both
+  sides grow together.
+- GIF frame delays are stored in hundredths of a second, so a 15 fps GIF alternates 7 and 6.
+- No colour management: untagged sources can show slightly different colours in the preview than in
+  the export (the browser decodes them as BT.709, FFmpeg as BT.601).
+- Colour, key, LUT and mask effects preview through WebGL2; without it the preview shows the clip
+  untouched (and says so) while the export still applies them.
+- GPU encoders make larger files than x264/x265 at the same visual quality; choose "Software" in the
+  export dialog when file size matters more than speed. HEVC files need a device or player that
+  supports HEVC.
+- Animated GIF and TIFF can't be imported (GIF export works); anamorphic (non-square-pixel) video is
+  treated as square.
 - Exports are limited to 400 layers (clips + captions + text) and 3 hours.

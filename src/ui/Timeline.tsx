@@ -1,12 +1,16 @@
 import { memo, useEffect, useRef, useState, type PointerEvent as RPointerEvent, type ReactNode, type WheelEvent as RWheelEvent } from 'react';
+import { filterById, isNeutralAdjust } from '../model/look';
 import * as ops from '../model/ops';
 import { formatTimecode } from '../model/ticks';
-import type { Asset, CaptionCue, Clip, ProjectDoc, TextOverlay, Track, TransitionKind } from '../model/types';
+import type { AdjustmentItem, Asset, CaptionCue, Clip, ProjectDoc, TextOverlay, Track, TransitionKind } from '../model/types';
 import { backend } from '../platform/backend';
 import {
   apply,
+  applyLook,
+  applyTransitionToClip,
   deleteSelection,
   docOf,
+  toast,
   playhead as currentPlayhead,
   playheadStore,
   removeGaps,
@@ -30,6 +34,8 @@ const TRANSITION_NAMES: Record<TransitionKind, string> = {
   wipe: 'Wipe',
 };
 
+type TimedThing = TextOverlay | CaptionCue | AdjustmentItem;
+
 const HEADER_W = 132;
 const RULER_H = 28;
 const SNAP_PX = 8;
@@ -37,13 +43,13 @@ const SNAP_PX = 8;
 type DragState =
   | { kind: 'clip-move'; id: string; start: number; trackId: string; snap: number | null }
   | { kind: 'clip-trim'; id: string; edge: 'start' | 'end'; value: number; snap: number | null }
-  | { kind: 'timed-move'; item: 'text' | 'caption'; id: string; start: number; snap: number | null }
-  | { kind: 'timed-trim'; item: 'text' | 'caption'; id: string; edge: 'start' | 'end'; value: number; snap: number | null };
+  | { kind: 'timed-move'; item: ops.TimedKind; id: string; start: number; snap: number | null }
+  | { kind: 'timed-trim'; item: ops.TimedKind; id: string; edge: 'start' | 'end'; value: number; snap: number | null };
 
 interface Lane {
   key: string;
   label: string;
-  kind: 'text' | 'caption' | 'video' | 'audio';
+  kind: 'text' | 'caption' | 'adjust' | 'video' | 'audio';
   track?: Track;
   height: number;
 }
@@ -74,6 +80,7 @@ export function Timeline() {
   const lanes: Lane[] = [
     { key: 'text', label: 'Text', kind: 'text', height: 30 },
     { key: 'captions', label: 'Captions', kind: 'caption', height: 28 },
+    { key: 'adjust', label: 'Adjustments', kind: 'adjust', height: 28 },
     ...ops.sortedTracks(doc).map((t) => ({ key: t.id, label: t.name, kind: t.kind, track: t, height: t.kind === 'video' ? 54 : 42 })),
   ];
 
@@ -195,7 +202,7 @@ export function Timeline() {
     );
   };
 
-  const startTimedMove = (e: RPointerEvent, item: 'text' | 'caption', t: TextOverlay | CaptionCue) => {
+  const startTimedMove = (e: RPointerEvent, item: ops.TimedKind, t: TimedThing) => {
     if (e.button !== 0) return;
     select({ kind: item, id: t.id });
     const len = t.endTicks - t.startTicks;
@@ -210,13 +217,13 @@ export function Timeline() {
         setDrag({ kind: 'timed-move', item, id: t.id, start: Math.max(0, start), snap: a.snap ?? b.snap });
       },
       () => {
-        apply(item === 'text' ? 'Move text' : 'Move caption', (d) => ops.moveTimed(d, item, t.id, Math.max(0, start)));
+        apply(item === 'text' ? 'Move text' : item === 'caption' ? 'Move caption' : 'Move adjustment layer', (d) => ops.moveTimed(d, item, t.id, Math.max(0, start)));
         setDrag(null);
       },
     );
   };
 
-  const startTimedTrim = (e: RPointerEvent, item: 'text' | 'caption', t: TextOverlay | CaptionCue, edge: 'start' | 'end') => {
+  const startTimedTrim = (e: RPointerEvent, item: ops.TimedKind, t: TimedThing, edge: 'start' | 'end') => {
     if (e.button !== 0) return;
     select({ kind: item, id: t.id });
     const base = edge === 'start' ? t.startTicks : t.endTicks;
@@ -235,18 +242,43 @@ export function Timeline() {
     );
   };
 
-  // Drop from the media bin.
+  // Drop from the left panel: media, a transition (onto a cut), a filter (onto a clip, or anywhere for
+  // a filter layer) or an adjustment layer.
   useEffect(() => {
     if (!binDrag) return;
     const up = (ev: PointerEvent) => {
       const bd = store.get().binDrag;
       store.set({ binDrag: null });
       if (!bd) return;
-      const laneEl = (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null)?.closest('[data-lane]') as HTMLElement | null;
+      const under = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+      const laneEl = under?.closest('[data-lane]') as HTMLElement | null;
       if (!laneEl) return;
       const t = Math.round(xToTicks(ev.clientX));
       const lane = doc.tracks.find((x) => x.id === laneEl.dataset.lane);
-      const asset = doc.assets.find((a) => a.id === bd.assetId);
+      const clipEl = under?.closest('[data-clip]') as HTMLElement | null;
+      if (bd.kind === 'transition') {
+        // The cut on this track nearest the drop point (within ~40 px).
+        const cuts = lane ? ops.trackClips(doc, lane.id).filter((c, i, list) => i > 0 && (c.transitionIn || ops.clipEnd(list[i - 1]) === c.startTicks)) : [];
+        const near = cuts.sort((a, b) => Math.abs(a.startTicks - t) - Math.abs(b.startTicks - t))[0];
+        if (!near || Math.abs(near.startTicks - t) * pxPerTick > 40) toast('info', 'Drop the transition where two clips meet.');
+        else applyTransitionToClip(near.id, bd.id as TransitionKind, bd.direction ?? 'left');
+        return;
+      }
+      if (bd.kind === 'filter' || bd.kind === 'preset' || bd.kind === 'lut' || bd.kind === 'adjustment') {
+        // Onto a clip with a picture: the clip takes the look. Onto an adjustment layer: the layer
+        // takes it. Anywhere else: a new adjustment layer at the drop point.
+        const clip = clipEl ? doc.clips.find((c) => c.id === clipEl.dataset.clip) : undefined;
+        const visual = clip && !clip.audioOnly && doc.assets.find((a) => a.id === clip.assetId)?.kind !== 'audio';
+        const adjEl = under?.closest('[data-adjust]') as HTMLElement | null;
+        const target = bd.kind === 'adjustment' ? null : clip && visual ? { kind: 'clip' as const, id: clip.id } : adjEl ? { kind: 'adjust' as const, id: adjEl.dataset.adjust! } : null;
+        applyLook(
+          target,
+          bd.kind === 'filter' ? { filter: bd.id } : bd.kind === 'preset' ? { preset: bd.id } : bd.kind === 'lut' ? { lut: { path: bd.id, name: bd.name } } : { custom: true },
+          t,
+        );
+        return;
+      }
+      const asset = doc.assets.find((a) => a.id === bd.id);
       if (!asset) return;
       const kindOk = lane && lane.kind === ops.trackKindFor(asset.kind);
       let clipId = '';
@@ -341,7 +373,7 @@ export function Timeline() {
               <div key={lane.key} className={`tl-row kind-${lane.kind}`} style={{ height: lane.height }}>
                 <LaneHeader lane={lane} />
                 <div
-                  className={`tl-lane${binDrag && lane.track ? ' drop-target' : ''}`}
+                  className={`tl-lane${binDrag && (lane.track || (lane.kind === 'adjust' && binDrag.kind !== 'asset' && binDrag.kind !== 'transition')) ? ' drop-target' : ''}`}
                   data-lane={lane.track?.id ?? lane.key}
                   style={{ width: contentW }}
                   onPointerDown={(e) => {
@@ -382,6 +414,21 @@ export function Timeline() {
                         onTrim={startTimedTrim}
                       />
                     ))}
+                  {lane.kind === 'adjust' &&
+                    doc.adjustments.map((a) => (
+                      <TimedItem
+                        key={a.id}
+                        item="adjust"
+                        t={a}
+                        label={a.filter ? `${a.name} · ${filterById(a.filter.id)?.name ?? ''} ${Math.round(a.filter.intensity * 100)}%` : a.name}
+                        fps={fps}
+                        pxPerTick={pxPerTick}
+                        drag={drag}
+                        selected={isSel(selection, 'adjust', a.id)}
+                        onMove={startTimedMove}
+                        onTrim={startTimedTrim}
+                      />
+                    ))}
                   {lane.track &&
                     doc.clips
                       .filter((c) => c.trackId === lane.track!.id && !(drag?.kind === 'clip-move' && drag.id === c.id))
@@ -395,6 +442,7 @@ export function Timeline() {
                           pxPerTick={pxPerTick}
                           drag={drag}
                           selected={isSel(selection, 'clip', c.id)}
+                          transitionSelected={isSel(selection, 'transition', c.id)}
                           muted={lane.track!.muted}
                           onMove={startClipMove}
                           onTrim={startClipTrim}
@@ -491,6 +539,7 @@ function ClipItem({
   pxPerTick,
   drag,
   selected,
+  transitionSelected,
   muted,
   onMove,
   onTrim,
@@ -502,6 +551,7 @@ function ClipItem({
   pxPerTick: number;
   drag: DragState | null;
   selected: boolean;
+  transitionSelected: boolean;
   muted: boolean;
   onMove: (e: RPointerEvent, c: Clip) => void;
   onTrim: (e: RPointerEvent, c: Clip, edge: 'start' | 'end') => void;
@@ -525,6 +575,11 @@ function ClipItem({
   if (clip.audioDetached) badges.push({ text: '♪ off', title: 'Sound detached onto an audio track' });
   if (clip.audioOnly) badges.push({ text: '⛓ Detached', title: clip.detachedFrom ? 'Sound detached from a video clip' : 'Sound detached from a deleted video clip' });
   if (clip.denoise > 0 && audible) badges.push({ text: 'NR', title: 'Noise reduction' });
+  if (clip.chromaKey) badges.push({ text: 'Key', title: 'Chroma key' });
+  if (clip.mask) badges.push({ text: 'Mask', title: `Mask (${clip.mask.shape})` });
+  if (clip.lut || !isNeutralAdjust(clip.color)) badges.push({ text: 'Adj', title: clip.lut ? `Colour: ${clip.lut.name}` : 'Colour adjustments' });
+  if (clip.canvas.kind !== 'none') badges.push({ text: clip.canvas.kind === 'blur' ? 'Blur bg' : 'Canvas', title: clip.canvas.kind === 'blur' ? 'Blurred canvas fill' : 'Colour canvas fill' });
+  const kfTimes = ops.keyframeTimes(clip);
   const described = [
     `${asset.name}, ${clip.audioOnly ? 'detached sound' : isFreeze ? 'freeze frame' : `${asset.kind} clip`} from ${formatTimecode(start, fps)} for ${formatTimecode(dur, fps)}`,
     offline && 'media offline',
@@ -539,6 +594,7 @@ function ClipItem({
     <div
       className={`clip kind-${viewKind}${selected ? ' selected' : ''}${offline ? ' offline' : ''}${isFreeze ? ' freeze' : ''}`}
       style={{ left: start * pxPerTick, width: w }}
+      data-clip={clip.id}
       onPointerDown={(e) => onMove(e, clip)}
     >
       <button
@@ -562,7 +618,7 @@ function ClipItem({
             ))}
           </span>
         )}
-        {xf > 0 && <span className={`xfade xf-${clip.transitionIn!.kind}`} style={{ width: xf * pxPerTick }} title={`${transitionName} ${formatTimecode(xf, fps)}`} />}
+        {xf > 0 && <span className={`xfade xf-${clip.transitionIn!.kind}`} style={{ width: xf * pxPerTick }} aria-hidden="true" />}
         {audible && (clip.fadeInTicks > 0 || clip.fadeOutTicks > 0) && (
           <svg className="fades" width={w} height="100%" viewBox={`0 0 ${w} 10`} preserveAspectRatio="none" aria-hidden="true">
             <polyline
@@ -576,6 +632,40 @@ function ClipItem({
         )}
         {offline && <span className="offline-tag">Offline</span>}
       </button>
+      {xf > 0 && (
+        // The transition is its own item, like CapCut's: click it to edit or delete it.
+        <button
+          className={`tr-chip${transitionSelected ? ' on' : ''}`}
+          style={{ left: Math.max(0, (xf * pxPerTick) / 2 - 11) }}
+          aria-label={`${transitionName} transition, ${formatTimecode(xf, fps)} long`}
+          aria-pressed={transitionSelected}
+          title={`${transitionName} · ${formatTimecode(xf, fps)} — click to edit`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            select({ kind: 'transition', id: clip.id });
+          }}
+        >
+          ⧓
+        </button>
+      )}
+      {kfTimes.length > 0 && (
+        <span className={`kf-marks${selected ? ' on' : ''}`} aria-hidden="true">
+          {kfTimes.map((t) => (
+            <span
+              key={t}
+              className="kf-mark"
+              style={{ left: t * pxPerTick }}
+              title={`Keyframe at ${formatTimecode(clip.startTicks + t, fps)}`}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                select({ kind: 'clip', id: clip.id });
+                seek(clip.startTicks + t);
+              }}
+            />
+          ))}
+        </span>
+      )}
       {selected && (
         <>
           <span className="trim-handle start" onPointerDown={(e) => onTrim(e, clip, 'start')} title="Drag to trim start (or press Q at the playhead)" aria-hidden="true" />
@@ -615,16 +705,16 @@ function TimedItem({
   onMove,
   onTrim,
 }: {
-  item: 'text' | 'caption';
-  t: TextOverlay | CaptionCue;
+  item: ops.TimedKind;
+  t: TimedThing;
   label: string;
   fps: number;
   pxPerTick: number;
   drag: DragState | null;
   selected: boolean;
   dim?: boolean;
-  onMove: (e: RPointerEvent, item: 'text' | 'caption', t: TextOverlay | CaptionCue) => void;
-  onTrim: (e: RPointerEvent, item: 'text' | 'caption', t: TextOverlay | CaptionCue, edge: 'start' | 'end') => void;
+  onMove: (e: RPointerEvent, item: ops.TimedKind, t: TimedThing) => void;
+  onTrim: (e: RPointerEvent, item: ops.TimedKind, t: TimedThing, edge: 'start' | 'end') => void;
 }) {
   let start = t.startTicks;
   let end = t.endTicks;
@@ -638,10 +728,15 @@ function TimedItem({
     }
   }
   return (
-    <div className={`timed kind-${item}${selected ? ' selected' : ''}${dim ? ' dim' : ''}`} style={{ left: start * pxPerTick, width: Math.max(4, (end - start) * pxPerTick) }} onPointerDown={(e) => onMove(e, item, t)}>
+    <div
+      className={`timed kind-${item}${selected ? ' selected' : ''}${dim ? ' dim' : ''}`}
+      style={{ left: start * pxPerTick, width: Math.max(4, (end - start) * pxPerTick) }}
+      onPointerDown={(e) => onMove(e, item, t)}
+      data-adjust={item === 'adjust' ? t.id : undefined}
+    >
       <button
         className="timed-body"
-        aria-label={`${item === 'text' ? 'Text' : 'Caption'} “${label}”, ${formatTimecode(start, fps)} to ${formatTimecode(end, fps)}`}
+        aria-label={`${item === 'text' ? 'Text' : item === 'caption' ? 'Caption' : 'Adjustment layer'} “${label}”, ${formatTimecode(start, fps)} to ${formatTimecode(end, fps)}`}
         aria-pressed={selected}
         onClick={() => select({ kind: item, id: t.id })}
         onFocus={() => select({ kind: item, id: t.id })}

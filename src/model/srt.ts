@@ -85,6 +85,14 @@ function srtTime(ticks: Ticks, fps: number): string {
   return `${p(h)}:${p(m)}:${p(s)},${p(ms, 3)}`;
 }
 
+/** The cues inside a timeline range (end exclusive), cut to it and timed from its start. */
+export function cuesInRange(cues: CaptionCue[], range: { startTicks: number; endTicks: number } | null): CaptionCue[] {
+  if (!range) return cues;
+  return cues
+    .filter((c) => c.endTicks > range.startTicks && c.startTicks < range.endTicks)
+    .map((c) => ({ ...c, startTicks: Math.max(c.startTicks, range.startTicks) - range.startTicks, endTicks: Math.min(c.endTicks, range.endTicks) - range.startTicks }));
+}
+
 export function writeSrt(cues: CaptionCue[], fps: number): string {
   return (
     [...cues]

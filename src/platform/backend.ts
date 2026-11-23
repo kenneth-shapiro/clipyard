@@ -112,6 +112,19 @@ export interface RenderOutcome {
   warnings: string[];
 }
 
+/** Export encoders that work on this machine. */
+export interface EncoderSupport {
+  video: string[];
+  mp3: boolean;
+}
+
+/** A parsed .cube LUT (normalised 0..1, red fastest). */
+export interface LutData {
+  title: string | null;
+  size: number;
+  data: number[];
+}
+
 export interface AppInfo {
   version: string;
   cacheDir: string;
@@ -133,6 +146,9 @@ export const backend = {
   appInfo: () => invoke<AppInfo>('app_info'),
   ffmpegStatus: (refresh = false) => invoke<FfmpegTools>('ffmpeg_status', { refresh }),
   setFfmpegPath: (path: string) => invoke<FfmpegTools>('set_ffmpeg_path', { path }),
+  /** Which video encoders (software / NVIDIA / AMD / Intel) work here; probed once and cached. */
+  exportEncoders: () => invoke<EncoderSupport>('export_encoders'),
+  loadLut: (path: string) => invoke<LutData>('load_lut', { path }),
   importMedia: (paths: string[]) => invoke<ImportResult[]>('import_media', { paths }),
   startProxy: (jobId: string, info: MediaInfo) => invoke<string>('start_proxy', { jobId, info }),
   cancelJob: (jobId: string) => invoke<boolean>('cancel_job', { jobId }),
@@ -150,6 +166,21 @@ export const backend = {
   readText: (path: string, maxBytes: number) => invoke<string>('read_text_file', { path, maxBytes }),
   writeText: (path: string, contents: string) => invoke<void>('write_text_file', { path, contents }),
   startRender: (jobId: string, plan: RenderPlan) => invoke<RenderOutcome>('start_render', { jobId, plan }),
+  exportTargetsExist: (paths: string[]) => invoke<boolean[]>('export_targets_exist', { paths }),
+  folderExists: (path: string) => invoke<boolean>('folder_exists', { path }),
+  /** The user's Videos folder (the default export location), or null if the OS has none. */
+  async videosFolder(): Promise<string | null> {
+    try {
+      const { videoDir } = await import('@tauri-apps/api/path');
+      return await videoDir();
+    } catch {
+      return null;
+    }
+  },
+  async pickFolder(title: string, defaultPath?: string): Promise<string | null> {
+    const r = await open({ title, directory: true, defaultPath });
+    return asList(r)[0] ?? null;
+  },
   createSamples: () => invoke<SampleSet>('create_samples'),
   openOutput: (path: string) => invoke<void>('open_output', { path }),
   revealOutput: (path: string) => invoke<void>('reveal_output', { path }),
@@ -183,8 +214,13 @@ export const backend = {
   },
   pickProjectSavePath: (defaultName: string) =>
     save({ title: 'Save project', defaultPath: `${defaultName}.clipyard`, filters: [{ name: 'Clipyard project', extensions: ['clipyard'] }] }),
-  pickExportPath: (defaultName: string) =>
-    save({ title: 'Export video', defaultPath: `${defaultName}.mp4`, filters: [{ name: 'MP4 video (H.264 + AAC)', extensions: ['mp4'] }] }),
+  pickExportPath: (defaultName: string, format: 'mp4' | 'mp3' | 'wav' | 'm4a' | 'gif' = 'mp4') => {
+    const names = { mp4: 'MP4 video', mp3: 'MP3 audio', wav: 'WAV audio', m4a: 'M4A audio (AAC)', gif: 'Animated GIF' };
+    return save({ title: format === 'mp4' ? 'Export video' : 'Export sound', defaultPath: `${defaultName}.${format}`, filters: [{ name: names[format], extensions: [format] }] });
+  },
+  async pickLut(): Promise<string | null> {
+    return asList(await open({ multiple: false, title: 'Import a LUT', filters: [{ name: 'Cube LUT', extensions: ['cube'] }] }))[0] ?? null;
+  },
   async pickSrt(): Promise<string | null> {
     return asList(await open({ multiple: false, title: 'Import captions', filters: [{ name: 'SubRip captions', extensions: ['srt'] }] }))[0] ?? null;
   },

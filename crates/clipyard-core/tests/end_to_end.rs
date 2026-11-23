@@ -2,7 +2,10 @@
 //! FFmpeg can't be found. Runs as one sequential test because some checks use process-wide
 //! environment hooks.
 
-use clipyard_core::plan::{AudioLayer, Output, Overlay, Rect, RenderPlan, Size, Transition, VideoLayer, PLAN_VERSION};
+use clipyard_core::plan::{
+    AdjustLayer, AudioLayer, BlurFill, ChromaKey, Curve, Effects, Image, Keyframe, Lut, Motion, MotionBase, Output, Overlay, Rect, RenderPlan, Size, TickRange, Transition, VideoLayer,
+    PLAN_VERSION,
+};
 use clipyard_core::{analysis, ffmpeg, media, project_io, render, samples};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +41,14 @@ fn vlayer(path: &str, start: u64, end: u64, src_sec: f64) -> VideoLayer {
         fade_out_ticks: 0,
         trans_in: None,
         trans_out: None,
+        motion: None,
+        effects: None,
+        blur_fill: None,
     }
+}
+
+fn kf(t: i64, v: f64, ease: &str) -> Keyframe {
+    Keyframe { t, v, ease: ease.into() }
 }
 
 fn alayer(path: &str, start: u64, end: u64, src_sec: f64, volume: f64) -> AudioLayer {
@@ -53,6 +63,22 @@ fn alayer(path: &str, start: u64, end: u64, src_sec: f64, volume: f64) -> AudioL
         fade_in_ticks: 0,
         fade_out_ticks: 0,
         denoise: 0,
+        volume_keys: None,
+    }
+}
+
+fn output(path: &Path) -> Output {
+    Output {
+        path: path.to_string_lossy().to_string(),
+        format: "mp4".into(),
+        encoder: "libx264".into(),
+        quality: "standard".into(),
+        bitrate_mbps: None,
+        fps: 0,
+        crf: 23,
+        preset: "veryfast".into(),
+        audio_bitrate_k: 160,
+        range: None,
     }
 }
 
@@ -80,8 +106,9 @@ fn base_plan(out: &Path, pulse: &str, harbor: &str, music: &str, overlay_png: &P
         background: "#101114".into(),
         video: vec![a, b],
         audio: vec![pulse_audio, music_audio],
+        adjust: vec![],
         overlays: vec![Overlay { id: "title".into(), start_ticks: 10, end_ticks: 100, x: 160, y: 200, w: 400, h: 120, png_base64: None, png_path: Some(overlay_png.to_string_lossy().to_string()) }],
-        output: Output { path: out.to_string_lossy().to_string(), crf: 23, preset: "veryfast".into(), audio_bitrate_k: 160 },
+        output: output(out),
     }
 }
 
@@ -341,6 +368,166 @@ fn end_to_end_acceptance() {
         .unwrap()
         .success());
     assert_eq!(media::measure_loudness(&tools, &silent, 0.0, 2.0).unwrap(), None);
+
+    // ── Batch A: keyframes (position, scale, rotation, opacity, volume) with a wipe, a keyed and
+    // graded clip with LUT, vignette and mask, and a blurred background fill.
+    let lut_path = dir.join("warm.cube");
+    let mut cube = String::from("TITLE \"Warm\"\nLUT_3D_SIZE 2\n");
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                cube.push_str(&format!("{} {} {}\n", (r as f64 * 0.9 + 0.1).min(1.0), g as f64 * 0.95, b as f64 * 0.8));
+            }
+        }
+    }
+    std::fs::write(&lut_path, cube).unwrap();
+    let mask_png = dir.join("mask.png");
+    assert!(ffmpeg::command(&tools.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=720x404,format=rgba,geq=r=255:g=255:b=255:a='if(lt(X,360),255,0)'", "-frames:v", "1"])
+        .arg(&mask_png)
+        .status()
+        .unwrap()
+        .success());
+    let fx_out = dir.join("batch-a.mp4");
+    let mut fp = base_plan(&fx_out, pulse, harbor, music, &png);
+    fp.duration_ticks = 150;
+    let mut fill = vlayer(harbor, 0, 90, 0.0);
+    fill.size = Size { w: 2276, h: 1280 };
+    fill.rect = Rect { x: -778, y: 0, w: 2276, h: 1280 };
+    fill.blur_fill = Some(BlurFill { small: Size { w: 284, h: 160 }, sigma: 8.0 });
+    let mut anim = vlayer(harbor, 0, 90, 0.0);
+    anim.size = Size { w: 1080, h: 606 };
+    anim.motion = Some(Motion {
+        base: MotionBase { x: 0.5, y: 0.5, scale: 1.0, rotation: 0.0, opacity: 1.0 },
+        x: Some(vec![kf(0, 0.3, "smooth"), kf(89, 0.7, "linear")]),
+        y: None,
+        scale: Some(vec![kf(0, 0.6, "linear"), kf(89, 1.5, "linear")]),
+        rotation: Some(vec![kf(0, -20.0, "linear"), kf(89, 20.0, "linear")]),
+        opacity: Some(vec![kf(0, 0.2, "linear"), kf(30, 1.0, "linear")]),
+        s_max: 1.5,
+        max_size: Size { w: 1080, h: 606 },
+        max_box: Size { w: 1240, h: 1240 },
+    });
+    let mut keyed = vlayer(pulse, 75, 150, 1.0);
+    keyed.trans_in = trans("wipe", "right", 15);
+    keyed.effects = Some(Effects {
+        key: Some(ChromaKey { color: "#ffffff".into(), similarity: 0.1, blend: 0.05, spill: None }),
+        lut: Some(Lut { path: lut_path.to_string_lossy().to_string(), intensity: 0.8 }),
+        gains: Some([1.1, 1.0, 0.9]),
+        saturation: Some(1.3),
+        curve: Some(Curve { gain: 1.2, contrast: 1.1, highlights: -0.05, shadows: 0.05, whites: 0.05, blacks: -0.05, brilliance: 0.1, fade: 0.1 }),
+        vignette: 0.6,
+        sharpen: 0.8,
+        clarity: 0.3,
+        mask: Some(Image { png_base64: None, png_path: Some(mask_png.to_string_lossy().to_string()) }),
+    });
+    fp.video = vec![fill, anim, keyed];
+    let mut ducked = alayer(music, 0, 150, 0.0, 1.0);
+    ducked.volume_keys = Some(vec![kf(0, 0.2, "linear"), kf(60, 1.0, "smooth"), kf(120, 0.5, "linear")]);
+    fp.audio = vec![ducked];
+    fp.overlays.clear();
+    let o = render::render(&tools, &fp, &dir.join("job9"), &cancel, |_| {}).expect("batch A render");
+    assert_eq!(o.verification.video_frames, Some(150), "batch A: exact frames");
+    assert!(o.warnings.is_empty(), "batch A filters are accepted: {:?}", o.warnings);
+    // The animated clip grows: its box at the last frame is wider than at the first.
+    let grab = |n: u32| -> Vec<u8> {
+        ffmpeg::command(&tools.ffmpeg)
+            .args(["-hide_banner", "-v", "error", "-i"])
+            .arg(&fx_out)
+            .args(["-vf", &format!("select=eq(n\\,{n})"), "-fps_mode", "passthrough", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let (f0, f70) = (grab(0), grab(70));
+    assert_eq!(f0.len(), 720 * 1280);
+    let differs = f0.iter().zip(&f70).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 24).count();
+    assert!(differs > 720 * 1280 / 20, "the animation changes the picture ({differs} pixels)");
+
+    // ── Export options: a range at another frame rate with HEVC, then sound-only files.
+    let hevc_out = dir.join("range-hevc.mp4");
+    let mut hp = base_plan(&hevc_out, pulse, harbor, music, &png);
+    hp.output.encoder = "libx265".into();
+    hp.output.fps = 60;
+    hp.output.range = Some(TickRange { start_ticks: 30, end_ticks: 120 });
+    let o = render::render(&tools, &hp, &dir.join("job10"), &cancel, |_| {}).expect("range + 60 fps + HEVC");
+    let v = &o.verification;
+    assert_eq!(v.video_codec, "hevc");
+    assert_eq!(v.video_frames, Some(180), "90 frames at 30 fps → 180 at 60 fps");
+    assert!((v.fps.unwrap() - 60.0).abs() < 0.01);
+    assert!((v.audio_duration_sec.unwrap() - 3.0).abs() <= 0.0215, "range sound length {:?}", v.audio_duration_sec);
+    assert!(o.warnings.is_empty(), "x265 is quiet: {:?}", o.warnings);
+    for fmt in ["mp3", "wav", "m4a"] {
+        let a_out = dir.join(format!("sound.{fmt}"));
+        let mut ap = base_plan(&a_out, pulse, harbor, music, &png);
+        ap.output.format = fmt.into();
+        ap.video.clear();
+        ap.overlays.clear();
+        let o = render::render(&tools, &ap, &dir.join(format!("job-{fmt}")), &cancel, |_| {}).unwrap_or_else(|e| panic!("{fmt} export: {e}"));
+        let v = &o.verification;
+        assert!(v.video_frames.is_none() && v.audio_codec.is_some(), "{fmt}: sound only");
+        assert!((v.audio_duration_sec.unwrap() - 5.5).abs() < 0.06, "{fmt} length {:?}", v.audio_duration_sec);
+        assert!(!render::partial_path(&a_out).exists());
+    }
+
+    // ── Panels & canvas: an adjustment layer (with LUT and a lightening vignette) over part of the
+    // timeline, a clip with a colour canvas behind it, and a GIF of the result.
+    let adj_out = dir.join("adjust.mp4");
+    let mut ap = base_plan(&adj_out, pulse, harbor, music, &png);
+    let mut colour = vlayer("", 75, 165, 0.0);
+    colour.kind = "color".into();
+    colour.color = Some("#2050ff".into());
+    colour.rect = Rect { x: 0, y: 0, w: 720, h: 1280 };
+    colour.size = Size { w: 720, h: 1280 };
+    colour.trans_in = trans("crossfade", "left", 15);
+    ap.video.insert(1, colour);
+    ap.adjust = vec![AdjustLayer {
+        start_ticks: 30,
+        end_ticks: 120,
+        effects: Effects {
+            key: None,
+            lut: Some(Lut { path: lut_path.to_string_lossy().to_string(), intensity: 1.0 }),
+            gains: None,
+            saturation: Some(0.0),
+            curve: None,
+            vignette: -0.8,
+            sharpen: 0.0,
+            clarity: 0.5,
+            mask: None,
+        },
+    }];
+    let o = render::render(&tools, &ap, &dir.join("job11"), &cancel, |_| {}).expect("adjustment layer render");
+    assert_eq!(o.verification.video_frames, Some(165));
+    assert!(o.warnings.is_empty(), "adjustment filters are accepted: {:?}", o.warnings);
+    // Inside the adjustment layer the picture is black and white; outside it isn't.
+    let rgb_at = |file: &Path, n: u32, x: u32, y: u32| -> Vec<u8> {
+        ffmpeg::command(&tools.ffmpeg)
+            .args(["-hide_banner", "-v", "error", "-i"])
+            .arg(file)
+            .args(["-vf", &format!("select=eq(n\\,{n}),format=rgb24,crop=1:1:{x}:{y}"), "-fps_mode", "passthrough", "-frames:v", "1", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let spread = |p: &[u8]| (*p.iter().max().unwrap() as i32 - *p.iter().min().unwrap() as i32).abs();
+    let inside = rgb_at(&adj_out, 60, 360, 640);
+    let outside = rgb_at(&adj_out, 10, 360, 640);
+    assert!(spread(&inside) <= 12, "grey inside the adjustment layer: {inside:?}");
+    assert!(spread(&outside) > 30, "colour outside it: {outside:?}");
+    // The colour canvas fills the area around harbor (letterbox) after the adjustment layer ends.
+    let canvas_px = rgb_at(&adj_out, 150, 360, 100);
+    assert!(canvas_px[2] > 180 && canvas_px[0] < 80, "blue canvas behind the clip: {canvas_px:?}");
+
+    let gif_out = dir.join("clip.gif");
+    let mut gp = base_plan(&gif_out, pulse, harbor, music, &png);
+    gp.output.format = "gif".into();
+    gp.output.fps = 15;
+    gp.audio.clear();
+    let o = render::render(&tools, &gp, &dir.join("job12"), &cancel, |_| {}).expect("GIF render");
+    let v = &o.verification;
+    assert_eq!(v.video_codec, "gif");
+    assert_eq!(v.video_frames, Some(83), "165 frames at 30 fps → 83 at 15 fps");
+    assert!(v.audio_codec.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -11,6 +11,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::ffmpeg_status,
             commands::set_ffmpeg_path,
+            commands::export_encoders,
+            commands::load_lut,
             commands::import_media,
             commands::start_proxy,
             commands::start_variant,
@@ -25,6 +27,8 @@ fn main() {
             commands::clear_autosave,
             commands::read_text_file,
             commands::write_text_file,
+            commands::export_targets_exist,
+            commands::folder_exists,
             commands::start_render,
             commands::create_samples,
             commands::open_output,

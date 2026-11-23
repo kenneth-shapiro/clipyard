@@ -7,8 +7,21 @@
  * same numbers as the FFmpeg filters the Rust side builds from the plan (`fade`, `overlay`
  * expressions, `crop` expressions, `afade`), including FFmpeg's integer rounding.
  */
+import { keyframeRange, keyframeValue } from './keyframes';
+import {
+  clarityAmount,
+  curveParams,
+  effectiveAdjust,
+  keyParams,
+  saturationFactor,
+  sharpenAmount,
+  spillType,
+  vignetteAngle,
+  wbGains,
+  type CurveParams,
+} from './look';
 import { clipDuration, clipEnd, MAX_GAIN, trackClips } from './ops';
-import type { Asset, Clip, DenoiseLevel, ProjectDoc, TextAlign, Ticks, TransitionDirection, TransitionKind } from './types';
+import type { Asset, Clip, ClipFilter, ClipLut, ColorAdjust, DenoiseLevel, Keyframe, Mask, ProjectDoc, TextAlign, Ticks, TransitionDirection, TransitionKind } from './types';
 
 export interface Rect {
   x: number;
@@ -28,8 +41,11 @@ export interface VideoLayer {
   /** Empty for solid colour layers. */
   assetId: string;
   trackId: string;
-  /** `solid`: a full-canvas colour (the dip of a dip-to-black/white transition). */
-  kind: 'video' | 'image' | 'solid';
+  /**
+   * `solid`: a full-canvas colour (the dip of a dip-to-black/white transition). `color`: a clip's
+   * canvas colour — full canvas, fading and moving with its clip like any picture layer.
+   */
+  kind: 'video' | 'image' | 'solid' | 'color';
   startTicks: Ticks;
   endTicks: Ticks;
   /** Media time (seconds) shown at the layer start — in the reversed copy when `reversed`. */
@@ -59,6 +75,63 @@ export interface VideoLayer {
   transOut: LayerTransition | null;
   /** Colour of a solid layer (`#rrggbb`). */
   color: string | null;
+  /**
+   * Keyframed animation, or null when nothing is animated. When position, scale or rotation are
+   * animated, `size` is the largest size the content reaches and `rect` its box at the first frame;
+   * use `layerGeom` for the placement at any frame.
+   */
+  motion: LayerMotion | null;
+  /** Keying, colour, LUT, vignette and mask, or null for an untouched picture. */
+  effects: LayerEffects | null;
+  /** This layer is the blurred background fill of clip `fillOf` (it shares that clip's media timing). */
+  fillOf: string | null;
+  blurFill: BlurFill | null;
+}
+
+export interface LayerMotion {
+  /** Values used by properties that have no keyframes. */
+  base: { x: number; y: number; scale: number; rotation: number; opacity: number };
+  x: Keyframe[] | null;
+  y: Keyframe[] | null;
+  scale: Keyframe[] | null;
+  rotation: Keyframe[] | null;
+  opacity: Keyframe[] | null;
+  /** Largest scale reached (the content is processed at that size, then scaled down per frame). */
+  sMax: number;
+  /** Content size at `sMax` (even). */
+  maxSize: { w: number; h: number };
+  /** Box the rotated content occupies at `maxSize`: fixed while rotation animates (even). */
+  maxBox: { w: number; h: number };
+}
+
+export interface LayerEffects {
+  /** FFmpeg `chromakey` parameters (BT.601 YUV of the key colour); `spill` picks `despill`'s type. */
+  key: { color: string; similarity: number; blend: number; spill: 'green' | 'blue' | null } | null;
+  lut: { path: string; intensity: number } | null;
+  gains: [number, number, number] | null;
+  saturation: number | null;
+  curve: CurveParams | null;
+  /** Signed vignette lens angle in radians: + darkens, − lightens, 0 = off. */
+  vignette: number;
+  /** `unsharp` luma amounts (0 = off). */
+  sharpen: number;
+  clarity: number;
+  mask: Mask | null;
+}
+
+/** An adjustment layer: colour steps applied to everything below (all video) for its time range. */
+export interface AdjustLayer {
+  id: string;
+  startTicks: Ticks;
+  endTicks: Ticks;
+  effects: LayerEffects;
+}
+
+export interface BlurFill {
+  /** The cover-sized picture is shrunk to this size, blurred, and scaled back up. */
+  small: { w: number; h: number };
+  /** Gaussian standard deviation in `small` pixels. */
+  sigma: number;
 }
 
 export interface AudioLayer {
@@ -75,6 +148,8 @@ export interface AudioLayer {
   fadeInTicks: Ticks;
   fadeOutTicks: Ticks;
   denoise: DenoiseLevel;
+  /** Volume keyframes (replace `volume`), or null. */
+  volumeKeys: Keyframe[] | null;
 }
 
 export interface TextSpec {
@@ -110,6 +185,8 @@ export interface Composition {
   /** Bottom to top. */
   video: VideoLayer[];
   audio: AudioLayer[];
+  /** Applied, in order, to the finished video picture (before text and captions). */
+  adjust: AdjustLayer[];
   /** Drawn above all video, in order. */
   overlays: OverlayItem[];
 }
@@ -129,10 +206,10 @@ export function cropRect(asset: Pick<Asset, 'width' | 'height'>, crop: Clip['cro
 }
 
 /** Unrotated placement of the cropped source (even size and position — FFmpeg places overlays on even pixels). */
-export function placeRect(crop: Rect, transform: Pick<Clip['transform'], 'x' | 'y' | 'scale'>, W: number, H: number): Rect {
+export function placeRect(crop: Rect, transform: Pick<Clip['transform'], 'x' | 'y' | 'scale'> & { stretch?: number }, W: number, H: number): Rect {
   const s = Math.min(W / crop.w, H / crop.h) * transform.scale;
   const w = Math.max(2, roundEven(crop.w * s));
-  const h = Math.max(2, roundEven(crop.h * s));
+  const h = Math.max(2, roundEven(crop.h * s * (transform.stretch ?? 1)));
   return { x: roundEven(transform.x * W - w / 2), y: roundEven(transform.y * H - h / 2), w, h };
 }
 
@@ -160,8 +237,84 @@ const transitionOf = (c: Clip | undefined): LayerTransition | null =>
 
 export const isDip = (k: TransitionKind): boolean => k === 'dipBlack' || k === 'dipWhite';
 
-export function buildComposition(doc: ProjectDoc): Composition {
-  const { width: W, height: H, fps } = doc.project;
+const copyTrack = (t: Keyframe[]): Keyframe[] | null => (t.length ? t.map((k) => ({ ...k })) : null);
+
+/** Keyframed motion of a clip on a `W`×`H` canvas, or null when nothing is animated. */
+export function motionOf(c: Clip, crop: Rect, W: number, H: number): LayerMotion | null {
+  const kf = c.keyframes;
+  const x = copyTrack(kf.x);
+  const y = copyTrack(kf.y);
+  const scale = copyTrack(kf.scale);
+  const rotation = copyTrack(kf.rotation);
+  const opacity = copyTrack(kf.opacity);
+  if (!x && !y && !scale && !rotation && !opacity) return null;
+  const fit = Math.min(W / crop.w, H / crop.h);
+  const sMax = scale ? keyframeRange(scale).max : c.transform.scale;
+  const maxSize = { w: Math.max(2, roundEven(crop.w * fit * sMax)), h: Math.max(2, roundEven(crop.h * fit * sMax * c.transform.stretch)) };
+  let maxBox: { w: number; h: number };
+  if (rotation) {
+    const d = 2 * Math.ceil(Math.hypot(maxSize.w, maxSize.h) / 2);
+    maxBox = { w: d, h: d };
+  } else {
+    const r = rotatedRect({ x: 0, y: 0, ...maxSize }, c.transform.rotation);
+    maxBox = { w: r.w, h: r.h };
+  }
+  return {
+    base: { x: c.transform.x, y: c.transform.y, scale: c.transform.scale, rotation: c.transform.rotation, opacity: c.opacity },
+    x,
+    y,
+    scale,
+    rotation,
+    opacity,
+    sMax,
+    maxSize,
+    maxBox,
+  };
+}
+
+/** Position, scale or rotation is animated (opacity alone keeps the layer's placement static). */
+export const geometryAnimated = (m: LayerMotion | null): m is LayerMotion => !!m && !!(m.x || m.y || m.scale || m.rotation);
+
+/** The colour steps of a look (adjustments + filter + LUT), or null when it changes nothing. */
+export function lookEffects(color: ColorAdjust, filter: ClipFilter | null, clipLut: ClipLut | null): Omit<LayerEffects, 'key' | 'mask'> | null {
+  const a = effectiveAdjust(color, filter);
+  const lut = clipLut && clipLut.intensity > 0 ? { path: clipLut.path, intensity: clipLut.intensity } : null;
+  const fx = {
+    lut,
+    gains: wbGains(a),
+    saturation: saturationFactor(a),
+    curve: curveParams(a),
+    vignette: vignetteAngle(a),
+    sharpen: sharpenAmount(a),
+    clarity: clarityAmount(a),
+  };
+  if (!fx.lut && !fx.gains && fx.saturation === null && !fx.curve && !fx.vignette && !fx.sharpen && !fx.clarity) return null;
+  return fx;
+}
+
+export function effectsOf(c: Clip): LayerEffects | null {
+  const k = c.chromaKey;
+  const key = k ? { color: k.color, ...keyParams(k), spill: k.despill ? spillType(k.color) : null } : null;
+  const look = lookEffects(c.color, c.filter, c.lut);
+  const mask = c.mask ? { ...c.mask } : null;
+  if (!key && !look && !mask) return null;
+  return { key, lut: null, gains: null, saturation: null, curve: null, vignette: 0, sharpen: 0, clarity: 0, ...look, mask };
+}
+
+/** Blur strength of each background level, as a fraction of the shrunk picture's short side. */
+export const BLUR_LEVELS = [0, 0.025, 0.05, 0.1] as const;
+
+export interface CompositionOptions {
+  /** Build at another resolution of the same shape (export at 4K etc.); text scales with it. */
+  width?: number;
+  height?: number;
+}
+
+export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {}): Composition {
+  const { fps } = doc.project;
+  const W = opts.width ?? doc.project.width;
+  const H = opts.height ?? doc.project.height;
+  const k = W / doc.project.width;
   const assets = new Map(doc.assets.map((a) => [a.id, a]));
   const video: VideoLayer[] = [];
   const audio: AudioLayer[] = [];
@@ -170,7 +323,8 @@ export function buildComposition(doc: ProjectDoc): Composition {
   const audioTracks = doc.tracks.filter((t) => t.kind === 'audio').sort((a, b) => a.order - b.order);
 
   const pushAudio = (c: Clip, asset: Asset, trackMuted: boolean, extraIn: Ticks, extraOut: Ticks) => {
-    if (!asset.hasAudio || c.muted || trackMuted || c.volume <= 0 || c.freezeTicks !== null) return;
+    const volumeKeys = copyTrack(c.keyframes.volume);
+    if (!asset.hasAudio || c.muted || trackMuted || (!volumeKeys && c.volume <= 0) || c.freezeTicks !== null) return;
     const dur = clipDuration(c);
     const timing = mediaTiming(c, asset, fps);
     audio.push({
@@ -186,6 +340,7 @@ export function buildComposition(doc: ProjectDoc): Composition {
       fadeInTicks: Math.min(dur, Math.max(c.fadeInTicks, extraIn)),
       fadeOutTicks: Math.min(dur, Math.max(c.fadeOutTicks, extraOut)),
       denoise: c.denoise,
+      volumeKeys,
     });
   };
 
@@ -199,20 +354,17 @@ export function buildComposition(doc: ProjectDoc): Composition {
       const transIn = transitionOf(c);
       const transOut = transitionOf(clips[i + 1]);
       const timing = mediaTiming(c, asset, fps);
-      video.push({
-        clipId: c.id,
+      const motion = motionOf(c, crop, W, H);
+      const common = {
         assetId: asset.id,
         trackId: track.id,
-        kind: asset.kind === 'image' ? 'image' : 'video',
+        kind: asset.kind === 'image' ? ('image' as const) : ('video' as const),
         startTicks: c.startTicks,
         endTicks: clipEnd(c),
         srcStartSec: timing.srcStartSec,
         rate: asset.kind === 'image' ? 1 : timing.rate,
         reversed: c.reversed && asset.kind !== 'image',
         crop,
-        size: { w: placed.w, h: placed.h },
-        rect: rotatedRect(placed, c.transform.rotation),
-        rotation: c.transform.rotation,
         flipH: c.transform.flipH,
         flipV: c.transform.flipV,
         opacity: c.opacity,
@@ -221,6 +373,62 @@ export function buildComposition(doc: ProjectDoc): Composition {
         transIn,
         transOut,
         color: null,
+      };
+      // Canvas fill right below the clip (it fades and moves with it): a colour, or a blurred copy.
+      const fillMotion = motion?.opacity ? { ...motion, x: null, y: null, scale: null, rotation: null } : null;
+      if (c.canvas.kind === 'blur') {
+        const cover = Math.max(W / crop.w, H / crop.h);
+        const size = { w: Math.max(2, roundEven(crop.w * cover)), h: Math.max(2, roundEven(crop.h * cover)) };
+        const small = { w: Math.max(2, roundEven(size.w / 8)), h: Math.max(2, roundEven(size.h / 8)) };
+        video.push({
+          ...common,
+          clipId: `${c.id}:fill`,
+          size,
+          rect: { x: roundEven((W - size.w) / 2), y: roundEven((H - size.h) / 2), w: size.w, h: size.h },
+          rotation: 0,
+          motion: fillMotion,
+          effects: null,
+          fillOf: c.id,
+          blurFill: { small, sigma: BLUR_LEVELS[c.canvas.blur] * Math.min(small.w, small.h) },
+        });
+      } else if (c.canvas.kind === 'color') {
+        video.push({
+          ...common,
+          kind: 'color',
+          clipId: `${c.id}:fill`,
+          srcStartSec: 0,
+          rate: 1,
+          reversed: false,
+          crop: { x: 0, y: 0, w: W, h: H },
+          flipH: false,
+          flipV: false,
+          size: { w: W, h: H },
+          rect: { x: 0, y: 0, w: W, h: H },
+          rotation: 0,
+          color: c.canvas.color,
+          motion: fillMotion,
+          effects: null,
+          fillOf: c.id,
+          blurFill: null,
+        });
+      }
+      let size = { w: placed.w, h: placed.h };
+      let rect = rotatedRect(placed, c.transform.rotation);
+      if (geometryAnimated(motion)) {
+        size = { ...motion.maxSize };
+        const g0 = geomOf(motion, 0, W, H);
+        rect = { x: roundEven(g0.x), y: roundEven(g0.y), w: g0.boxW, h: g0.boxH };
+      }
+      video.push({
+        ...common,
+        clipId: c.id,
+        size,
+        rect,
+        rotation: c.transform.rotation,
+        motion,
+        effects: effectsOf(c),
+        fillOf: null,
+        blurFill: null,
       });
       if (transIn && isDip(transIn.kind)) {
         // The colour sits right above the incoming clip, so tracks above stay on top of the dip.
@@ -246,6 +454,10 @@ export function buildComposition(doc: ProjectDoc): Composition {
           transIn,
           transOut: null,
           color: transIn.kind === 'dipWhite' ? '#ffffff' : '#000000',
+          motion: null,
+          effects: null,
+          fillOf: null,
+          blurFill: null,
         });
       }
       if (!c.audioDetached) pushAudio(c, asset, track.muted, transIn?.durationTicks ?? 0, transOut?.durationTicks ?? 0);
@@ -263,6 +475,7 @@ export function buildComposition(doc: ProjectDoc): Composition {
 
   const overlays: OverlayItem[] = [];
   const maxWidth = Math.round(W * 0.9);
+  const font = (px: number) => (k === 1 ? px : Math.max(1, Math.round(px * k)));
   for (const t of doc.textOverlays) {
     overlays.push({
       id: t.id,
@@ -275,7 +488,7 @@ export function buildComposition(doc: ProjectDoc): Composition {
         anchorY: Math.round(t.y * H),
         anchor: 'center',
         maxWidth,
-        fontSize: t.fontSize,
+        fontSize: font(t.fontSize),
         color: t.color,
         bold: t.bold,
         align: t.align,
@@ -298,7 +511,7 @@ export function buildComposition(doc: ProjectDoc): Composition {
           anchorY: Math.round(H * (1 - s.bottomMargin)),
           anchor: 'bottom',
           maxWidth: Math.round(W * 0.86),
-          fontSize: s.fontSize,
+          fontSize: font(s.fontSize),
           color: s.color,
           bold: true,
           align: 'center',
@@ -309,7 +522,14 @@ export function buildComposition(doc: ProjectDoc): Composition {
     }
   }
 
-  return { width: W, height: H, fps, durationTicks: doc.project.durationTicks, background: doc.project.background, video, audio, overlays };
+  const adjust: AdjustLayer[] = [];
+  for (const a of [...doc.adjustments].sort((x, y) => x.startTicks - y.startTicks)) {
+    const look = lookEffects(a.color, a.filter, a.lut);
+    if (!look) continue;
+    adjust.push({ id: a.id, startTicks: a.startTicks, endTicks: a.endTicks, effects: { key: null, mask: null, ...look } });
+  }
+
+  return { width: W, height: H, fps, durationTicks: doc.project.durationTicks, background: doc.project.background, video, audio, adjust, overlays };
 }
 
 export const isActive = (l: { startTicks: Ticks; endTicks: Ticks }, f: number): boolean => f >= l.startTicks && f < l.endTicks;
@@ -329,6 +549,61 @@ const fadeIn = (k: number, s: number, n: number): number => (k < s ? 0 : k >= s 
 /** FFmpeg `fade=t=out:s=S:n=N`: factor at frame k. */
 const fadeOut = (k: number, s: number, n: number): number => (k < s ? 1 : k >= s + n ? 0 : 1 - (k - s) / n);
 
+/** Placement of a layer at one frame. */
+export interface FrameGeom {
+  /** Drawn content size before rotation (canvas pixels; fractional while scale animates). */
+  w: number;
+  h: number;
+  /** Box the rotated content occupies (even) and its top-left before FFmpeg's overlay rounding. */
+  boxW: number;
+  boxH: number;
+  x: number;
+  y: number;
+  /** Degrees clockwise. */
+  rotation: number;
+  /** Box size relative to the box the content is processed in (1 unless scale animates). */
+  rx: number;
+  ry: number;
+  /** Width/height of the box the content is processed in (before any per-frame scaling). */
+  procW: number;
+  procH: number;
+}
+
+function geomOf(m: LayerMotion, k: number, W: number, H: number): FrameGeom {
+  const s = m.scale ? keyframeValue(m.scale, k) : m.base.scale;
+  // FFmpeg: scale=w='max(2,2*floor(MBW*S/SMAX/2+0.5))' — the same rounding as roundEven.
+  const boxW = m.scale ? Math.max(2, roundEven((m.maxBox.w * s) / m.sMax)) : m.maxBox.w;
+  const boxH = m.scale ? Math.max(2, roundEven((m.maxBox.h * s) / m.sMax)) : m.maxBox.h;
+  const rx = boxW / m.maxBox.w;
+  const ry = boxH / m.maxBox.h;
+  const cx = (m.x ? keyframeValue(m.x, k) : m.base.x) * W;
+  const cy = (m.y ? keyframeValue(m.y, k) : m.base.y) * H;
+  return {
+    w: m.maxSize.w * rx,
+    h: m.maxSize.h * ry,
+    boxW,
+    boxH,
+    x: cx - boxW / 2,
+    y: cy - boxH / 2,
+    rotation: m.rotation ? keyframeValue(m.rotation, k) : m.base.rotation,
+    rx,
+    ry,
+    procW: m.maxBox.w,
+    procH: m.maxBox.h,
+  };
+}
+
+/** Where a layer sits at project frame `f` (static layers: their fixed rectangle). */
+export function layerGeom(l: VideoLayer, f: number, W: number, H: number): FrameGeom {
+  if (geometryAnimated(l.motion)) return geomOf(l.motion, Math.floor(f) - l.startTicks, W, H);
+  return { w: l.size.w, h: l.size.h, boxW: l.rect.w, boxH: l.rect.h, x: l.rect.x, y: l.rect.y, rotation: l.rotation, rx: 1, ry: 1, procW: l.rect.w, procH: l.rect.h };
+}
+
+/** Clip opacity at layer frame `k` (keyframed or static). */
+export function layerOpacity(l: VideoLayer, k: number): number {
+  return l.motion?.opacity ? clamp01(keyframeValue(l.motion.opacity, k)) : l.opacity;
+}
+
 /**
  * Opacity of a video layer at (possibly fractional) project frame `f`: clip opacity × picture fades ×
  * transition. Each factor is the one the matching FFmpeg filter applies.
@@ -341,7 +616,7 @@ export function videoAlpha(l: VideoLayer, f: number): number {
     const h = dipHalf(d);
     return fadeIn(k, 0, h) * fadeOut(k, h, d - h);
   }
-  let a = l.opacity;
+  let a = layerOpacity(l, k);
   if (l.fadeInTicks > 0) a *= fadeIn(k, 0, l.fadeInTicks);
   if (l.fadeOutTicks > 0) a *= fadeOut(k, frames - l.fadeOutTicks, l.fadeOutTicks);
   const ti = l.transIn;
@@ -383,25 +658,28 @@ export function layerOffset(l: VideoLayer, f: number, W: number, H: number): { d
 }
 
 /**
- * Wipe edge for a layer at frame `f`, in layer-box pixels: the visible part is `[0, cut)` (`keep:
- * 'start'`) or `[cut, size)` (`keep: 'end'`) along `axis`. Null when the layer isn't being wiped in.
+ * Wipe edge for a layer at frame `f`, in the pixels of the box the content is processed in (the layer
+ * box itself unless scale animates): the visible part is `[0, cut)` (`keep: 'start'`) or `[cut, size)`
+ * (`keep: 'end'`) along `axis`. Null when the layer isn't being wiped in.
  */
-export function wipeCut(l: VideoLayer, f: number, W: number, H: number): { axis: 'x' | 'y'; keep: 'start' | 'end'; cut: number } | null {
+export function wipeCut(l: VideoLayer, f: number, W: number, H: number, g: FrameGeom = layerGeom(l, f, W, H)): { axis: 'x' | 'y'; keep: 'start' | 'end'; cut: number } | null {
   const ti = l.transIn;
   if (!ti || ti.kind !== 'wipe') return null;
   const k = Math.floor(f) - l.startTicks;
   const p = progress(k, 0, ti.durationTicks);
   const even = (v: number) => 2 * Math.floor(v / 2);
-  const r = l.rect;
+  // Canvas edge position → processed-box pixels (rx = ry = 1 and procW = rect.w for static layers).
+  const cx = (edge: number) => even(Math.min(g.procW, Math.max(0, (edge - g.x) / g.rx)));
+  const cy = (edge: number) => even(Math.min(g.procH, Math.max(0, (edge - g.y) / g.ry)));
   switch (ti.direction) {
     case 'right':
-      return { axis: 'x', keep: 'start', cut: even(Math.min(r.w, Math.max(0, W * p - r.x))) };
+      return { axis: 'x', keep: 'start', cut: cx(W * p) };
     case 'left':
-      return { axis: 'x', keep: 'end', cut: even(Math.min(r.w, Math.max(0, W * (1 - p) - r.x))) };
+      return { axis: 'x', keep: 'end', cut: cx(W * (1 - p)) };
     case 'down':
-      return { axis: 'y', keep: 'start', cut: even(Math.min(r.h, Math.max(0, H * p - r.y))) };
+      return { axis: 'y', keep: 'start', cut: cy(H * p) };
     case 'up':
-      return { axis: 'y', keep: 'end', cut: even(Math.min(r.h, Math.max(0, H * (1 - p) - r.y))) };
+      return { axis: 'y', keep: 'end', cut: cy(H * (1 - p)) };
   }
 }
 
@@ -411,7 +689,8 @@ export const overlayPos = (v: number): number => Math.trunc(v) & ~1;
 /** Linear gain of an audio layer at time `f` (fractional frames). Matches FFmpeg `afade` (curve=tri). */
 export function audioGain(l: AudioLayer, f: number): number {
   if (f < l.startTicks || f >= l.endTicks) return 0;
-  let g = l.volume;
+  // FFmpeg: volume='KF(t*fps)':eval=frame, then the afades.
+  let g = l.volumeKeys ? keyframeValue(l.volumeKeys, f - l.startTicks) : l.volume;
   const fromStart = f - l.startTicks;
   const toEnd = l.endTicks - f;
   if (l.fadeInTicks > 0 && fromStart < l.fadeInTicks) g *= fromStart / l.fadeInTicks;

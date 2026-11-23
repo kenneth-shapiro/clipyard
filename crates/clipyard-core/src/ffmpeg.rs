@@ -141,6 +141,54 @@ fn describe(ffmpeg: PathBuf, ffprobe: PathBuf) -> CoreResult<FfmpegTools> {
     })
 }
 
+/// Encoders this machine can actually use for exports.
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EncoderSupport {
+    /// Working video encoders, software first (`libx264`, `libx265`, `h264_nvenc`, …).
+    pub video: Vec<String>,
+    /// MP3 export (libmp3lame) is available.
+    pub mp3: bool,
+}
+
+const VIDEO_CANDIDATES: [&str; 8] = ["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "h264_amf", "hevc_amf", "h264_qsv", "hevc_qsv"];
+
+fn listed_encoders(tools: &FfmpegTools) -> Vec<String> {
+    command(&tools.ffmpeg)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.split_whitespace().nth(1).map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// Try each listed video encoder with a tiny test encode. FFmpeg lists hardware encoders even when
+/// the GPU or driver they need is missing, so only a real encode tells which ones work.
+pub fn probe_encoders(tools: &FfmpegTools) -> EncoderSupport {
+    let listed = listed_encoders(tools);
+    let handles: Vec<_> = VIDEO_CANDIDATES
+        .iter()
+        .filter(|e| listed.iter().any(|l| l == *e))
+        .map(|e| {
+            let ffmpeg = tools.ffmpeg.clone();
+            let enc = e.to_string();
+            std::thread::spawn(move || {
+                let pix = if enc.ends_with("_qsv") { "nv12" } else { "yuv420p" };
+                let ok = command(&ffmpeg)
+                    .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=gray:s=256x256:r=30:d=0.2", "-frames:v", "3", "-pix_fmt", pix, "-c:v", &enc, "-f", "null", "-"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                (enc, ok)
+            })
+        })
+        .collect();
+    let working: Vec<String> = handles.into_iter().filter_map(|h| h.join().ok()).filter(|(_, ok)| *ok).map(|(e, _)| e).collect();
+    let video = VIDEO_CANDIDATES.iter().filter(|e| working.iter().any(|w| w == *e)).map(|e| e.to_string()).collect();
+    EncoderSupport { video, mp3: listed.iter().any(|l| l == "libmp3lame") }
+}
+
 /// "9.0.2-essentials_build-www.gyan.dev" → 9; "n7.1" → 7; git builds ("N-1234-g...") → 99 (assume modern).
 pub fn parse_major(version: &str) -> u32 {
     let v = version.trim_start_matches(|c: char| !c.is_ascii_digit() && c != 'N');
