@@ -258,8 +258,9 @@ export interface Clip {
   /** For a detached audio clip: the video clip it came from (null once that clip is gone). */
   detachedFrom: string | null;
   /**
-   * Transition from the previous clip on the same track. When set, this clip overlaps the
-   * previous clip by exactly `durationTicks` (it starts that many ticks before the previous clip ends).
+   * Transition from the previous clip on the same track, which this clip touches. It plays across
+   * the cut (half before, half after — see `ops.transitionHalves`) without moving either clip; each
+   * clip runs on into its source footage past the cut, repeating its edge frame when there is none.
    */
   transitionIn: Transition | null;
   /** Animation of position, scale, rotation, opacity and volume. Animated properties ignore their static value. */

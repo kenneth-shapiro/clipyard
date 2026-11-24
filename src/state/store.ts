@@ -1108,6 +1108,20 @@ export function applyLook(target: Selection | null, look: { filter?: string; pre
 
 // ───────────────────────────── transitions from the panel ─────────────────────────────
 
+/**
+ * A transition that runs past the footage repeats edge frames (CapCut's "duplicate frames"): say so,
+ * with how many. Clip lengths never change.
+ */
+export function noteDuplicateFrames(clipId: string) {
+  const d = currentDoc();
+  if (!d.clips.some((c) => c.id === clipId)) return;
+  const { outgoing, incoming } = ops.transitionDuplicateFrames(d, clipId);
+  const n = outgoing + incoming;
+  if (n > 0) {
+    toast('info', `Not enough footage past the cut, so the transition repeats ${n} edge frame${n === 1 ? '' : 's'}. Clip lengths stay the same.`);
+  }
+}
+
 /** Put a transition on the cut into `clipId` (half a second, or shorter when the clips are short). */
 export function applyTransitionToClip(clipId: string, kind: TransitionKind, direction: TransitionDirection = 'left'): boolean {
   const d = currentDoc();
@@ -1120,10 +1134,18 @@ export function applyTransitionToClip(clipId: string, kind: TransitionKind, dire
     toast('info', 'Transitions go on a cut: drop it where two clips meet.');
     return false;
   }
-  const max = Math.max(1, Math.min(ops.MAX_TRANSITION_SEC * fps, Math.min(ops.clipDuration(clip), ops.clipDuration(prev)) - 1));
-  const len = Math.max(kind === 'dipBlack' || kind === 'dipWhite' ? 2 : 1, Math.min(clip.transitionIn?.durationTicks ?? Math.round(fps / 2), max));
+  const dip = kind === 'dipBlack' || kind === 'dipWhite';
+  const max = ops.maxTransitionTicks(d, clipId);
+  if (max < (dip ? 2 : 1)) {
+    toast('info', ops.clipEnd(prev) !== clip.startTicks ? 'Transitions go where two clips touch. Close the gap first.' : 'These clips are too short for a transition.');
+    return false;
+  }
+  const len = Math.max(dip ? 2 : 1, Math.min(clip.transitionIn?.durationTicks ?? Math.round(fps / 2), max));
   const ok = apply(clip.transitionIn ? 'Change transition' : 'Add transition', (x) => ops.setTransition(x, clipId, len, { kind, direction }));
-  if (ok) select({ kind: 'transition', id: clipId });
+  if (ok) {
+    select({ kind: 'transition', id: clipId });
+    noteDuplicateFrames(clipId);
+  }
   return ok;
 }
 
@@ -1957,6 +1979,8 @@ export async function loadSampleProject() {
     doc = ops.fitClip(doc, c1.clipId, 'fill');
     const c2 = ops.addClip(doc, meadow.id);
     doc = ops.trimClipEnd(c2.doc, c2.clipId, 5 * fps + 4 * fps);
+    // Start half a second in, so the crossfade has meadow footage before the cut to play.
+    doc = ops.setClipSource(doc, c2.clipId, fps / 2, fps / 2 + 4 * fps);
     doc = ops.setTransition(doc, c2.clipId, 15);
     const t = ops.addText(doc, 0, 'Harbor → Meadow');
     doc = ops.updateText(t.doc, t.id, { endTicks: 3 * fps, y: 0.2 });

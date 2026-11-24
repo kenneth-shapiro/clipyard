@@ -6,6 +6,7 @@
 import {
   audioGain,
   isActive,
+  isFrozenAt,
   layerGeom,
   layerOffset,
   overlayPos,
@@ -350,9 +351,16 @@ export class PreviewEngine {
     this.startFrom(this.frame);
   }
 
-  /** Park an element on a freeze frame (mid-frame time avoids boundary ambiguity). */
-  private park(el: HTMLMediaElement, layer: VideoLayer | AudioLayer) {
-    const target = layer.srcStartSec + 0.5 / this.comp!.fps;
+  /**
+   * Media time of a still at frame `f` — a freeze frame, or a transition's repeated edge frame
+   * (mid-frame time avoids boundary ambiguity).
+   */
+  private stillTime(layer: VideoLayer | AudioLayer, f: number): number {
+    return layer.rate === 0 ? layer.srcStartSec + 0.5 / this.comp!.fps : sourceTimeSec(layer, f, this.comp!.fps);
+  }
+
+  /** Park an element on a still (see `stillTime`). */
+  private park(el: HTMLMediaElement, target: number) {
     if (!el.paused) el.pause();
     if (el.readyState >= 1 && Math.abs(el.currentTime - target) > 0.25 / this.comp!.fps && !el.seeking) el.currentTime = target;
   }
@@ -369,8 +377,8 @@ export class PreviewEngine {
     for (const { key, layer, audio } of this.mediaLayers()) {
       const e = this.entries.get(key);
       if (!e || !(e.el instanceof HTMLMediaElement) || e.failed || !isActive(layer, f0)) continue;
-      if (layer.rate === 0) {
-        this.park(e.el, layer);
+      if (isFrozenAt(layer, f0)) {
+        this.park(e.el, this.stillTime(layer, f0));
         this.setGain(e, 0);
         continue;
       }
@@ -462,7 +470,7 @@ export class PreviewEngine {
       const e = this.entries.get(key);
       if (!e || !(e.el instanceof HTMLMediaElement) || e.el.readyState < 1) continue;
       const f = isActive(layer, this.frame) ? this.frame : layer.startTicks;
-      const target = layer.rate === 0 ? layer.srcStartSec + 0.5 / fps : sourceTimeSec(layer, f + 0.5, fps);
+      const target = isFrozenAt(layer, f) ? this.stillTime(layer, f) : sourceTimeSec(layer, f + 0.5, fps);
       if (Math.abs(e.el.currentTime - target) > 0.25 / fps) e.el.currentTime = target;
     }
   }
@@ -486,8 +494,8 @@ export class PreviewEngine {
       const el = e.el;
       const rate = layer.rate;
       if (isActive(layer, f)) {
-        if (rate === 0) {
-          this.park(el, layer);
+        if (isFrozenAt(layer, f)) {
+          this.park(el, this.stillTime(layer, f));
           this.setGain(e, 0);
           continue;
         }
@@ -518,8 +526,9 @@ export class PreviewEngine {
         }
       } else {
         const startsIn = (layer.startTicks - f) / comp.fps;
-        const t0 = layer.srcStartSec;
-        if (startsIn > 0 && startsIn <= this.startLatency && rate > 0) {
+        const startsStill = isFrozenAt(layer, layer.startTicks);
+        const t0 = startsStill ? this.stillTime(layer, layer.startTicks) : layer.srcStartSec;
+        if (startsIn > 0 && startsIn <= this.startLatency && !startsStill) {
           // Start the element just early enough that it is really playing when its clip begins.
           if (el.paused && el.readyState >= 2) {
             this.setGain(e, 0);
@@ -531,8 +540,7 @@ export class PreviewEngine {
         } else {
           if (!el.paused) el.pause();
           // Park upcoming clips on their first frame shortly before they start.
-          const park = rate === 0 ? t0 + 0.5 / comp.fps : t0;
-          if (startsIn > 0 && startsIn < 1.0 && Math.abs(el.currentTime - park) > 0.05 && !el.seeking) el.currentTime = park;
+          if (startsIn > 0 && startsIn < 1.0 && Math.abs(el.currentTime - t0) > 0.05 && !el.seeking) el.currentTime = t0;
         }
       }
     }

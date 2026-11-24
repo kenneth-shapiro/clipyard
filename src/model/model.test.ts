@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { audioGain, buildComposition, cropRect, placeRect, videoAlpha } from './composition';
+import { audioGain, buildComposition, cropRect, isFrozenAt, placeRect, sourceTimeSec, videoAlpha } from './composition';
 import { commit, createHistory, mapAll, redo, undo } from './history';
 import * as ops from './ops';
 import { parseProject, relativePath, resolveRelative, serializeProject } from './projectFile';
@@ -112,32 +112,88 @@ describe('timeline edits', () => {
     expect(() => ops.reorderClip(reordered, b.clipId, -1)).toThrow(EditError);
   });
 
-  it('adds a crossfade by overlapping clips and removes it again', () => {
+  it('adds a crossfade across the cut without moving anything, and removes it again', () => {
     const { doc: d0, assets } = docWithAssets(2, { durationSec: 2 });
     const a = ops.addClip(d0, assets[0].id);
     const b = ops.addClip(a.doc, assets[1].id);
     const x = ops.setTransition(b.doc, b.clipId, 15);
-    expect(ops.getClip(x, b.clipId).startTicks).toBe(45);
-    expect(x.project.durationTicks).toBe(105);
+    expect(ops.getClip(x, b.clipId).startTicks).toBe(60);
+    expect(x.project.durationTicks).toBe(120);
     const comp = buildComposition(x);
+    const la = comp.video.find((l) => l.clipId === a.clipId)!;
     const lb = comp.video.find((l) => l.clipId === b.clipId)!;
     expect(lb.transIn).toEqual({ kind: 'crossfade', direction: 'left', durationTicks: 15 });
+    // 7 frames before the cut, 8 after. Both clips use their whole media, so each repeats its edge
+    // frame past the cut ("duplicate frames").
+    expect([la.startTicks, la.endTicks, la.holdInTicks, la.holdOutTicks]).toEqual([0, 68, 0, 8]);
+    expect([lb.startTicks, lb.endTicks, lb.holdInTicks, lb.holdOutTicks]).toEqual([53, 120, 7, 0]);
+    expect(ops.transitionDuplicateFrames(x, b.clipId)).toEqual({ outgoing: 8, incoming: 7 });
     expect(lb.fadeInTicks).toBe(0);
-    expect(videoAlpha(lb, 45)).toBe(0);
-    expect(videoAlpha(lb, 60)).toBe(1);
-    // Audio of the outgoing clip fades out over the overlap; incoming fades in.
+    expect(videoAlpha(lb, 53)).toBe(0);
+    expect(videoAlpha(lb, 68)).toBe(1);
+    // Sound has nothing past the cut to play, so it crossfades inside the clips.
     const aa = comp.audio.find((l) => l.clipId === a.clipId)!;
     const ab = comp.audio.find((l) => l.clipId === b.clipId)!;
-    expect(aa.fadeOutTicks).toBe(15);
-    expect(ab.fadeInTicks).toBe(15);
+    expect([aa.endTicks, aa.fadeOutTicks]).toEqual([60, 7]);
+    expect([ab.startTicks, ab.fadeInTicks]).toEqual([60, 8]);
     // Edges joined by a crossfade are locked.
     expect(() => ops.trimClipEnd(x, a.clipId, 50)).toThrow(EditError);
     const removed = ops.setTransition(x, b.clipId, 0);
     expect(ops.getClip(removed, b.clipId).startTicks).toBe(60);
     expect(removed.project.durationTicks).toBe(120);
+    expect(buildComposition(removed).video.find((l) => l.clipId === b.clipId)).toMatchObject({ startTicks: 60, holdInTicks: 0 });
     // A gap prevents crossfading.
     const gapped = ops.moveClip(b.doc, b.clipId, 90);
     expect(() => ops.setTransition(gapped, b.clipId, 10)).toThrow(/touch/);
+  });
+
+  it('plays the footage past the cut when the clips have it', () => {
+    const { doc: d0, assets } = docWithAssets(2, { durationSec: 2 });
+    const a = ops.addClip(d0, assets[0].id);
+    const b = ops.addClip(a.doc, assets[1].id);
+    // A ends 10 frames before its media does; B starts 10 frames into its media.
+    let doc = ops.setClipSource(b.doc, a.clipId, 0, 50);
+    doc = ops.moveClip(doc, b.clipId, 50);
+    doc = ops.setClipSource(doc, b.clipId, 10, 60);
+    doc = ops.setTransition(doc, b.clipId, 10);
+    expect(ops.transitionDuplicateFrames(doc, b.clipId)).toEqual({ outgoing: 0, incoming: 0 });
+    const comp = buildComposition(doc);
+    const la = comp.video.find((l) => l.clipId === a.clipId)!;
+    const lb = comp.video.find((l) => l.clipId === b.clipId)!;
+    expect([la.endTicks, la.holdOutTicks]).toEqual([55, 0]);
+    expect([lb.startTicks, lb.holdInTicks]).toEqual([45, 0]);
+    expect(lb.srcStartSec).toBeCloseTo(5 / 30, 9);
+    // B's media frame 5 shows 5 frames before the cut; A's frame 54 shows 4 frames after it.
+    expect(sourceTimeSec(lb, 45, 30)).toBeCloseTo(5 / 30, 9);
+    expect(sourceTimeSec(la, 54, 30)).toBeCloseTo(54 / 30, 9);
+    // The sound crossfades over the same 10 frames, from each clip's own footage.
+    const aa = comp.audio.find((l) => l.clipId === a.clipId)!;
+    const ab = comp.audio.find((l) => l.clipId === b.clipId)!;
+    expect([aa.endTicks, aa.fadeOutTicks, ab.startTicks, ab.fadeInTicks]).toEqual([55, 10, 45, 10]);
+    expect(ab.srcStartSec).toBeCloseTo(5 / 30, 9);
+    // Repeated frames hold the edge frame mid-way, and the layer counts as a still there.
+    const x = buildComposition(ops.setTransition(ops.setClipSource(doc, b.clipId, 2, 52), b.clipId, 10));
+    const lx = x.video.find((l) => l.clipId === b.clipId)!;
+    expect([lx.holdInTicks, lx.srcStartSec]).toEqual([3, 0]);
+    expect([isFrozenAt(lx, 45), isFrozenAt(lx, 47), isFrozenAt(lx, 48)]).toEqual([true, true, false]);
+    expect(sourceTimeSec(lx, 45, 30)).toBeCloseTo(0.5 / 30, 9);
+    expect(sourceTimeSec(lx, 48, 30)).toBeCloseTo(0, 9);
+  });
+
+  it('limits a transition so each half fits its clip', () => {
+    const { doc: d0, assets } = docWithAssets(3, { durationSec: 2 });
+    const a = ops.addClip(d0, assets[0].id);
+    const b = ops.addClip(a.doc, assets[1].id);
+    let doc = ops.trimClipEnd(b.doc, b.clipId, 70); // B is 10 frames long
+    expect(ops.maxTransitionTicks(doc, b.clipId)).toBe(20);
+    doc = ops.setTransition(doc, b.clipId, 20);
+    const c = ops.addClip(doc, assets[2].id);
+    // B's first 10 frames already belong to the transition into it: nothing is left for another.
+    expect(ops.maxTransitionTicks(c.doc, c.clipId)).toBe(1);
+    expect(() => ops.setTransition(c.doc, c.clipId, 4)).toThrow(/too short/);
+    // Splitting inside either half of a transition is refused.
+    expect(() => ops.splitClip(doc, a.clipId, 55)).toThrow(/inside a transition/);
+    expect(() => ops.splitClip(doc, a.clipId, 45)).not.toThrow();
   });
 
   it('mutes and fades audio, and track mute removes audio layers', () => {

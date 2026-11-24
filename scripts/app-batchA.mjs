@@ -248,7 +248,8 @@ async function main() {
         { name: 'keyframes mid-animation', f: 45 },
         { name: 'keyframes end', f: 85 },
         { name: 'graded + LUT + vignette under a keyed, masked clip', f: 130 },
-        { name: 'wipe into an animated clip', f: st('${ids.p}') + 6 },
+        { name: 'wipe into an animated clip, before the cut', f: st('${ids.p}') - 3 },
+        { name: 'wipe into an animated clip, after the cut', f: st('${ids.p}') + 3 },
         { name: 'scale keyframes after the wipe', f: st('${ids.p}') + 40 },
       ];`);
     for (const p of probes) {

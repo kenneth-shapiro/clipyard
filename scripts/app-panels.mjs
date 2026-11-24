@@ -178,13 +178,37 @@ async function main() {
     const tr = await app.evaluate(`${C}
       await tab('.left-panel .tabs', 'Transitions');
       const tiles = qa('.gallery-panel .tile').length;
+      const durBefore = D().project.durationTicks;
       A.seek(92); await wait(200);
       byLabel('Add Push right').click(); await wait(300);
       const h = clip('${ids.h}');
       const sel = S().selection;
       const head = q('.inspector .insp-kind')?.textContent;
-      return { tiles, kind: h.transitionIn?.kind, dir: h.transitionIn?.direction, len: h.transitionIn?.durationTicks, sel, head };`);
-    log('Transitions: 15 tiles; clicking one adds it to the cut nearest the playhead and selects it', tr.tiles === 15 && tr.kind === 'push' && tr.dir === 'right' && tr.len === 15 && tr.sel?.kind === 'transition' && tr.head === 'Transition', tr);
+      // CapCut-style: nothing moves; the chip sits on the cut and the marked span straddles it.
+      const chip = q('[data-clip="${ids.h}"] .tr-chip').getBoundingClientRect();
+      const band = q('[data-clip="${ids.h}"] .xfade').getBoundingClientRect();
+      const left = q('[data-clip="${ids.h}"]').getBoundingClientRect().left;
+      const note = q('.inspector .dup-note')?.textContent ?? '';
+      const toastText = S().toasts.map(t => t.text).find(t => /repeats/.test(t)) ?? '';
+      return { tiles, kind: h.transitionIn?.kind, dir: h.transitionIn?.direction, len: h.transitionIn?.durationTicks, sel, head,
+        start: h.startTicks, durBefore, durAfter: D().project.durationTicks,
+        chipOff: Math.round(chip.left + chip.width / 2 - left), bandLeft: Math.round(band.left - left), bandRight: Math.round(band.right - left), note, toastText };`);
+    log(
+      'Transitions: 15 tiles; clicking one adds it to the cut nearest the playhead and selects it',
+      tr.tiles === 15 && tr.kind === 'push' && tr.dir === 'right' && tr.len === 15 && tr.sel?.kind === 'transition' && tr.head === 'Transition',
+      tr,
+    );
+    log(
+      'A transition plays across the cut: clips stay put, the video keeps its length, the chip sits on the join',
+      tr.start === 90 && tr.durAfter === tr.durBefore && Math.abs(tr.chipOff) <= 1 && tr.bandLeft < 0 && tr.bandRight > 0,
+      { start: tr.start, durBefore: tr.durBefore, durAfter: tr.durAfter, chipOff: tr.chipOff, band: [tr.bandLeft, tr.bandRight] },
+    );
+    // Harbor starts at the very beginning of its media: its half of the push repeats its first frame.
+    log(
+      'Too little footage before the cut: the first frame repeats, and the panel and a notice say so',
+      /first frame repeats for 7 frames/.test(tr.note) && /repeats 7 edge frames/.test(tr.toastText),
+      { note: tr.note, toast: tr.toastText },
+    );
     await app.shot('panels-transitions');
     const cutPts = await app.evaluate(`${C}
       A.select(null); await wait(200);
@@ -493,7 +517,8 @@ async function main() {
       return [
         { name: 'colour canvas behind a scaled clip, Retro filter, Golden Hour layer', f: 40 },
         { name: 'Noir filter + whites/blacks/brilliance/fade/sharpen/clarity + lightening vignette', f: st('${ids.h}') + 40 },
-        { name: 'push transition under the Golden Hour layer', f: st('${ids.h}') + 6 },
+        { name: 'push in from a repeated first frame, under the Golden Hour layer', f: st('${ids.h}') - 2 },
+        { name: 'push, outgoing clip playing past its cut', f: st('${ids.h}') + 4 },
         { name: 'dip to black', f: st('${ids.p}') + 4 },
         { name: 'grey adjustment layer over a star-masked clip with a preset look', f: grey.startTicks + 15 },
         { name: 'star mask after the grey layer', f: grey.endTicks + 5 },

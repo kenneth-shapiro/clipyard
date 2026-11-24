@@ -32,6 +32,8 @@ export interface PlanVideoLayer {
   srcStartSec: number;
   /** Media seconds per timeline second; 0 = freeze frame. */
   rate: number;
+  /** Frames at the layer start that repeat its first frame (a transition past the footage's start). */
+  holdInTicks: number;
   crop: Rect;
   size: { w: number; h: number };
   rect: Rect;
@@ -243,6 +245,8 @@ export function buildRenderPlan(
         endTicks: l.endTicks,
         srcStartSec: l.srcStartSec,
         rate: l.rate,
+        // Repeats at the end need nothing: the graph clones the last frame once the footage ends.
+        holdInTicks: l.holdInTicks,
         crop: l.crop,
         size: l.size,
         rect: l.rect,

@@ -30,6 +30,7 @@ fn vlayer(path: &str, start: u64, end: u64, src_sec: f64) -> VideoLayer {
         end_ticks: end,
         src_start_sec: src_sec,
         rate: 1.0,
+        hold_in_ticks: 0,
         crop: CROP_A,
         size: Size { w: RECT_A.w, h: RECT_A.h },
         rect: RECT_A,

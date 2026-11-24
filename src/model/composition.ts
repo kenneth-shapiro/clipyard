@@ -7,7 +7,7 @@
  * same numbers as the FFmpeg filters the Rust side builds from the plan (`fade`, `overlay`
  * expressions, `crop` expressions, `afade`), including FFmpeg's integer rounding.
  */
-import { keyframeRange, keyframeValue } from './keyframes';
+import { keyframeRange, keyframeValue, shiftKeyframes } from './keyframes';
 import {
   clarityAmount,
   curveParams,
@@ -20,7 +20,7 @@ import {
   wbGains,
   type CurveParams,
 } from './look';
-import { clipDuration, clipEnd, MAX_GAIN, trackClips } from './ops';
+import { clipDuration, clipEnd, clipHandles, MAX_GAIN, trackClips, transitionHalves } from './ops';
 import type { Asset, Clip, ClipFilter, ClipLut, ColorAdjust, DenoiseLevel, Keyframe, Mask, ProjectDoc, TextAlign, Ticks, TransitionDirection, TransitionKind } from './types';
 
 export interface Rect {
@@ -53,6 +53,13 @@ export interface VideoLayer {
   /** Media seconds per timeline second (the clip speed); 0 for a freeze frame. */
   rate: number;
   reversed: boolean;
+  /**
+   * Repeated edge frames: a transition plays across each cut, so the layer runs past its clip into
+   * the footage beyond it; where that footage runs out, the first frame is held for `holdInTicks`
+   * at the layer start and the last for `holdOutTicks` at its end (CapCut's "duplicate frames").
+   */
+  holdInTicks: Ticks;
+  holdOutTicks: Ticks;
   /** Crop rectangle in SOURCE pixels (even integers). */
   crop: Rect;
   /** Size the cropped source is scaled to, before rotation (even). */
@@ -322,25 +329,37 @@ export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {})
   const videoTracks = doc.tracks.filter((t) => t.kind === 'video').sort((a, b) => a.order - b.order);
   const audioTracks = doc.tracks.filter((t) => t.kind === 'audio').sort((a, b) => a.order - b.order);
 
-  const pushAudio = (c: Clip, asset: Asset, trackMuted: boolean, extraIn: Ticks, extraOut: Ticks) => {
-    const volumeKeys = copyTrack(c.keyframes.volume);
-    if (!asset.hasAudio || c.muted || trackMuted || (!volumeKeys && c.volume <= 0) || c.freezeTicks !== null) return;
+  /**
+   * A clip's sound. Across a transition it crossfades with its neighbour, running past the cut into
+   * the clip's footage for the transition's half (as far as there is footage: sound repeats nothing).
+   */
+  const pushAudio = (c: Clip, asset: Asset, trackMuted: boolean, tIn: LayerTransition | null, tOut: LayerTransition | null) => {
+    const keys = copyTrack(c.keyframes.volume);
+    if (!asset.hasAudio || c.muted || trackMuted || (!keys && c.volume <= 0) || c.freezeTicks !== null) return;
     const dur = clipDuration(c);
     const timing = mediaTiming(c, asset, fps);
+    const handles = clipHandles(c, asset);
+    const hIn = tIn ? transitionHalves(tIn.durationTicks) : null;
+    const hOut = tOut ? transitionHalves(tOut.durationTicks) : null;
+    const pre = hIn ? Math.min(hIn.before, handles.pre) : 0;
+    const post = hOut ? Math.min(hOut.after, handles.post) : 0;
+    const len = dur + pre + post;
+    const fadeIn = Math.min(len, Math.max(c.fadeInTicks, hIn ? pre + hIn.after : 0));
+    const fadeOut = Math.min(len - fadeIn, Math.max(c.fadeOutTicks, hOut ? hOut.before + post : 0));
     audio.push({
       clipId: c.id,
       assetId: asset.id,
-      startTicks: c.startTicks,
-      endTicks: clipEnd(c),
-      srcStartSec: timing.srcStartSec,
+      startTicks: c.startTicks - pre,
+      endTicks: clipEnd(c) + post,
+      srcStartSec: Math.max(0, timing.srcStartSec - (pre * timing.rate) / fps),
       rate: timing.rate,
       reversed: c.reversed,
       keepPitch: c.keepPitch,
       volume: c.volume,
-      fadeInTicks: Math.min(dur, Math.max(c.fadeInTicks, extraIn)),
-      fadeOutTicks: Math.min(dur, Math.max(c.fadeOutTicks, extraOut)),
+      fadeInTicks: fadeIn,
+      fadeOutTicks: fadeOut,
       denoise: c.denoise,
-      volumeKeys,
+      volumeKeys: keys && pre ? keys.map((k) => ({ ...k, t: k.t + pre })) : keys,
     });
   };
 
@@ -353,17 +372,29 @@ export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {})
       const placed = placeRect(crop, c.transform, W, H);
       const transIn = transitionOf(c);
       const transOut = transitionOf(clips[i + 1]);
+      // Each transition plays across its cut: the layer starts early / ends late by the transition's
+      // half, showing the footage beyond the clip's edges and holding the edge frame where it runs out.
+      const inHalf = transIn ? transitionHalves(transIn.durationTicks).before : 0;
+      const outHalf = transOut ? transitionHalves(transOut.durationTicks).after : 0;
+      const handles = clipHandles(c, asset);
+      const holdIn = Math.max(0, inHalf - handles.pre);
+      const holdOut = Math.max(0, outHalf - handles.post);
       const timing = mediaTiming(c, asset, fps);
-      const motion = motionOf(c, crop, W, H);
+      const srcStartSec = asset.kind === 'video' && timing.rate > 0 ? Math.max(0, timing.srcStartSec - ((inHalf - holdIn) * timing.rate) / fps) : timing.srcStartSec;
+      // Keyframe times count from the layer start.
+      const motion = motionOf(inHalf ? { ...c, keyframes: shiftKeyframes(c.keyframes, inHalf) } : c, crop, W, H);
       const common = {
         assetId: asset.id,
         trackId: track.id,
         kind: asset.kind === 'image' ? ('image' as const) : ('video' as const),
-        startTicks: c.startTicks,
-        endTicks: clipEnd(c),
-        srcStartSec: timing.srcStartSec,
+        startTicks: c.startTicks - inHalf,
+        endTicks: clipEnd(c) + outHalf,
+        srcStartSec,
         rate: asset.kind === 'image' ? 1 : timing.rate,
         reversed: c.reversed && asset.kind !== 'image',
+        // Stills have unlimited footage (no holds).
+        holdInTicks: holdIn,
+        holdOutTicks: holdOut,
         crop,
         flipH: c.transform.flipH,
         flipV: c.transform.flipV,
@@ -399,6 +430,8 @@ export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {})
           srcStartSec: 0,
           rate: 1,
           reversed: false,
+          holdInTicks: 0,
+          holdOutTicks: 0,
           crop: { x: 0, y: 0, w: W, h: H },
           flipH: false,
           flipV: false,
@@ -437,11 +470,13 @@ export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {})
           assetId: '',
           trackId: track.id,
           kind: 'solid',
-          startTicks: c.startTicks,
-          endTicks: c.startTicks + transIn.durationTicks,
+          startTicks: c.startTicks - inHalf,
+          endTicks: c.startTicks - inHalf + transIn.durationTicks,
           srcStartSec: 0,
           rate: 0,
           reversed: false,
+          holdInTicks: 0,
+          holdOutTicks: 0,
           crop: { x: 0, y: 0, w: W, h: H },
           size: { w: W, h: H },
           rect: { x: 0, y: 0, w: W, h: H },
@@ -460,7 +495,7 @@ export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {})
           blurFill: null,
         });
       }
-      if (!c.audioDetached) pushAudio(c, asset, track.muted, transIn?.durationTicks ?? 0, transOut?.durationTicks ?? 0);
+      if (!c.audioDetached) pushAudio(c, asset, track.muted, transIn, transOut);
     });
   }
   for (const track of audioTracks) {
@@ -468,8 +503,7 @@ export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {})
     clips.forEach((c, i) => {
       const asset = assets.get(c.assetId);
       if (!asset) return;
-      const next = clips[i + 1];
-      pushAudio(c, asset, track.muted, c.transitionIn?.durationTicks ?? 0, next?.transitionIn?.durationTicks ?? 0);
+      pushAudio(c, asset, track.muted, transitionOf(c), transitionOf(clips[i + 1]));
     });
   }
 
@@ -698,7 +732,25 @@ export function audioGain(l: AudioLayer, f: number): number {
   return Math.max(0, Math.min(MAX_GAIN, g));
 }
 
-/** Media time (seconds) a layer shows at project frame `f`. */
-export function sourceTimeSec(l: { startTicks: Ticks; srcStartSec: number; rate: number }, f: number, fps: number): number {
-  return l.srcStartSec + ((f - l.startTicks) * l.rate) / fps;
+type Timed = { startTicks: Ticks; endTicks: Ticks; srcStartSec: number; rate: number; holdInTicks?: Ticks; holdOutTicks?: Ticks };
+
+/**
+ * Media time (seconds) a layer shows at project frame `f`. Through repeated edge frames it stays
+ * mid-way into the first or last frame (mid-frame avoids boundary ambiguity).
+ */
+export function sourceTimeSec(l: Timed, f: number, fps: number): number {
+  const holdIn = l.holdInTicks ?? 0;
+  const holdOut = l.holdOutTicks ?? 0;
+  let k = f - l.startTicks - holdIn;
+  const played = l.endTicks - l.startTicks - holdIn - holdOut;
+  if (holdIn > 0 && k < 0) k = 0.5;
+  else if (holdOut > 0 && k >= played) k = played - 0.5;
+  return l.srcStartSec + (k * l.rate) / fps;
+}
+
+/** The layer shows a still at frame `f`: a freeze frame, or a repeated edge frame of a transition. */
+export function isFrozenAt(l: Timed, f: number): boolean {
+  if (l.rate === 0) return true;
+  if ((l.holdInTicks ?? 0) > 0 && f < l.startTicks + l.holdInTicks!) return true;
+  return (l.holdOutTicks ?? 0) > 0 && f >= l.endTicks - l.holdOutTicks!;
 }

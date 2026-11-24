@@ -204,6 +204,10 @@ pub struct VideoLayer {
     pub src_start_sec: f64,
     /// Media seconds per timeline second; 0 = freeze frame.
     pub rate: f64,
+    /// Frames at the layer start that repeat its first frame: a transition reaching past the start of
+    /// the footage. (Repeats at the end need nothing: the graph clones the last frame once it ends.)
+    #[serde(default)]
+    pub hold_in_ticks: u64,
     pub crop: Rect,
     /// Size the cropped source is scaled to (the largest size reached when scale animates).
     pub size: Size,
@@ -482,7 +486,7 @@ impl RenderPlan {
                     return Err(bad(format!("video layer {i} fades are longer than the clip")));
                 }
                 for t in [&l.trans_in, &l.trans_out].into_iter().flatten() {
-                    if !valid_transition(t, frames) || t.duration_ticks >= frames {
+                    if !valid_transition(t, frames) {
                         return Err(bad(format!("video layer {i} transition")));
                     }
                 }
@@ -528,10 +532,15 @@ impl RenderPlan {
             if l.fade_in_ticks + l.fade_out_ticks > frames {
                 return Err(bad(format!("video layer {i} fades are longer than the clip")));
             }
+            // A layer spans its clip plus each transition's half past the cut, so a transition can
+            // fill the whole layer (a clip exactly as long as the transition's other half).
             for t in [&l.trans_in, &l.trans_out].into_iter().flatten() {
-                if !valid_transition(t, frames) || t.duration_ticks >= frames {
+                if !valid_transition(t, frames) {
                     return Err(bad(format!("video layer {i} transition")));
                 }
+            }
+            if l.hold_in_ticks >= frames || (l.hold_in_ticks > 0 && (l.kind != "video" || l.rate == 0.0)) {
+                return Err(bad(format!("video layer {i} repeated frames")));
             }
             if let Some(m) = &l.motion {
                 if !valid_motion(m) || (m.geometry_animated() && (m.max_size != l.size)) {

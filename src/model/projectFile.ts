@@ -7,6 +7,8 @@
  *   2 — clip speed, freeze frames, reverse, opacity, rotation & mirroring, picture fades, detached
  *       audio, noise reduction, transition kinds with direction; waveform path for video assets.
  *   3 — keyframes, colour adjustments, LUTs, chroma key, masks, blurred backgrounds; more canvas shapes.
+ *   4 — transitions play across the cut instead of overlapping their clips (old overlaps become
+ *       cuts at their middle; nothing looks different).
  * To change the format: bump PROJECT_FILE_VERSION and add a step to MIGRATIONS that upgrades
  * the previous version's raw JSON in place.
  */
@@ -36,7 +38,7 @@ import { durationSecToTicks, SUPPORTED_FPS } from './ticks';
 import type { KeyframeProp, ProjectDoc } from './types';
 
 export const PROJECT_FILE_FORMAT = 'clipyard.project';
-export const PROJECT_FILE_VERSION = 3;
+export const PROJECT_FILE_VERSION = 4;
 export const PROJECT_FILE_EXTENSION = 'clipyard';
 export const MAX_PROJECT_BYTES = 50 * 1024 * 1024;
 
@@ -94,7 +96,70 @@ const MIGRATIONS: Record<number, (raw: RawFile) => RawFile> = {
     }
     return { ...raw, version: 3, doc };
   },
+  // 3 → 4: a transition no longer overlaps its clips; it plays across the cut. Each old overlap of
+  // d frames becomes a cut at its middle with both clips trimmed back to it; the trimmed frames are
+  // the footage the transition plays past the cut, so every frame shows exactly as before and the
+  // timeline keeps its length.
+  3: (raw) => {
+    const doc = isRecord(raw.doc) ? { ...raw.doc } : raw.doc;
+    if (isRecord(doc) && Array.isArray(doc.clips)) {
+      const clips = doc.clips.map((c: unknown) => (isRecord(c) ? { ...c } : c));
+      const byTrack = new Map<unknown, RawRecord[]>();
+      for (const c of clips) {
+        if (!isRecord(c) || !isNum(c.startTicks)) continue;
+        byTrack.set(c.trackId, [...(byTrack.get(c.trackId) ?? []), c]);
+      }
+      for (const list of byTrack.values()) {
+        list.sort((a, b) => (a.startTicks as number) - (b.startTicks as number));
+        for (let i = 1; i < list.length; i++) {
+          const t = list[i].transitionIn;
+          if (!isRecord(t) || !isNum(t.durationTicks) || t.durationTicks < 1) continue;
+          const before = Math.floor(t.durationTicks / 2);
+          trimRawClip(list[i - 1], 'end', t.durationTicks - before);
+          trimRawClip(list[i], 'start', before);
+        }
+      }
+      doc.clips = clips;
+    }
+    return { ...raw, version: 4, doc };
+  },
 };
+
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const r6 = (v: number) => Math.round(v * 1e6) / 1e6;
+
+/**
+ * Remove `n` frames from one end of a clip in a raw (pre-validation) project, the way the trim
+ * tools do: the source point under that end moves (the in-point for a reversed clip's end), a freeze
+ * frame gets shorter, keyframes stay on their content, and fades shrink to fit.
+ */
+function trimRawClip(c: RawRecord, end: 'start' | 'end', n: number) {
+  if (n <= 0) return;
+  const speed = isNum(c.speed) && c.speed > 0 ? c.speed : 1;
+  if (isNum(c.freezeTicks)) c.freezeTicks -= n;
+  else if (isNum(c.inTicks) && isNum(c.outTicks)) {
+    // Start: forward clips move their in-point, reversed ones their out-point; the end mirrors it.
+    if ((end === 'start') !== (c.reversed === true)) c.inTicks = r6(c.inTicks + n * speed);
+    else c.outTicks = r6(c.outTicks - n * speed);
+  }
+  if (end === 'start') {
+    if (isNum(c.startTicks)) c.startTicks += n;
+    if (isRecord(c.keyframes)) {
+      const kf: RawRecord = {};
+      for (const [p, list] of Object.entries(c.keyframes)) {
+        kf[p] = Array.isArray(list) ? list.map((k: unknown) => (isRecord(k) && isNum(k.t) ? { ...k, t: k.t - n } : k)) : list;
+      }
+      c.keyframes = kf;
+    }
+  }
+  const dur = isNum(c.freezeTicks) ? c.freezeTicks : isNum(c.inTicks) && isNum(c.outTicks) ? Math.round((c.outTicks - c.inTicks) / speed) : null;
+  if (dur === null) return;
+  for (const [a, b] of [['fadeInTicks', 'fadeOutTicks'], ['videoFadeInTicks', 'videoFadeOutTicks']] as const) {
+    if (!isNum(c[a]) || !isNum(c[b])) continue;
+    c[a] = Math.min(c[a] as number, dur);
+    c[b] = Math.min(c[b] as number, dur - (c[a] as number));
+  }
+}
 
 const tick = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const hex = z.string().regex(/^#[0-9a-fA-F]{6}$/);

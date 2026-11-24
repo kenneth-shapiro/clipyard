@@ -2159,13 +2159,21 @@ code {
   border-color: var(--accent);
   color: var(--accent);
 }
+/* A transition that repeats edge frames (not enough footage past the cut). */
+.dup-note {
+  color: var(--focus);
+}
+/* A transition's span, centred on the cut over the end of one clip and the start of the next. */
 .xfade {
   position: absolute;
-  left: 0;
   top: 0;
   bottom: 0;
-  background: linear-gradient(90deg, rgba(14, 15, 18, 0.85), rgba(14, 15, 18, 0));
-  border-right: 1px dashed rgba(255, 255, 255, 0.6);
+  z-index: 2;
+  pointer-events: none;
+  border-radius: 6px;
+  background: linear-gradient(90deg, rgba(14, 15, 18, 0), rgba(14, 15, 18, 0.8) 50%, rgba(14, 15, 18, 0));
+  border-left: 1px dashed rgba(255, 255, 255, 0.55);
+  border-right: 1px dashed rgba(255, 255, 255, 0.55);
 }
 /* The volume line (CapCut's): under a video clip's filmstrip, or across an audio clip's waveform. */
 .vol-band {

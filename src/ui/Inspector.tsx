@@ -486,12 +486,26 @@ function TimingSection({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
 
 function TransitionSection({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
   const fps = doc.project.fps;
-  const dur = ops.clipDuration(clip);
   const list = ops.trackClips(doc, clip.trackId);
   const prev = list[list.findIndex((c) => c.id === clip.id) - 1];
-  const touching = prev && (ops.clipEnd(prev) === clip.startTicks || !!clip.transitionIn);
-  const xfMax = prev ? Math.max(1, Math.min(ops.MAX_TRANSITION_SEC * fps, Math.min(dur, ops.clipDuration(prev)) - 1)) : 1;
+  const touching = !!prev && ops.clipEnd(prev) === clip.startTicks;
+  const xfMax = Math.max(1, ops.maxTransitionTicks(doc, clip.id));
   const transition = clip.transitionIn;
+  const dup = transition ? ops.transitionDuplicateFrames(doc, clip.id) : { outgoing: 0, incoming: 0 };
+  const prevName = prev ? doc.assets.find((a) => a.id === prev.assetId)?.name ?? 'the previous clip' : '';
+  const dupNote =
+    dup.outgoing + dup.incoming > 0 ? (
+      <p className="panel-hint dup-note" role="note">
+        Not enough footage past the cut:{' '}
+        {[
+          dup.outgoing > 0 && `the last frame of “${prevName}” repeats for ${dup.outgoing} frame${dup.outgoing === 1 ? '' : 's'}`,
+          dup.incoming > 0 && `this clip’s first frame repeats for ${dup.incoming} frame${dup.incoming === 1 ? '' : 's'}`,
+        ]
+          .filter(Boolean)
+          .join(' and ')}
+        . Clip lengths stay the same.
+      </p>
+    ) : null;
   const audioTrack = doc.tracks.find((t) => t.id === clip.trackId)!.kind === 'audio';
   const setTransitionKind = (kind: TransitionKind | 'none') => {
     if (kind === 'none') apply('Remove transition', (d) => ops.setTransition(d, clip.id, 0));
@@ -522,6 +536,7 @@ function TransitionSection({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
                 onChange={(v) => apply('Crossfade length', (d) => ops.setTransition(d, clip.id, Math.max(1, Math.round(v * fps))), keyOf(clip, 'xf'))}
               />
             )}
+            {dupNote}
           </>
         ) : (
           <p className="panel-hint">Crossfades need a clip right before this one on the same track, with no gap.</p>
@@ -571,7 +586,8 @@ function TransitionSection({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
                 </div>
               </>
             )}
-            <p className="panel-hint">The clip overlaps the previous one, so the project gets shorter by the transition length.</p>
+            {dupNote}
+            <p className="panel-hint">The transition plays across the cut, half before and half after. Clips don’t move and the video keeps its length.</p>
           </>
         ) : (
           <p className="panel-hint">There is a gap before this clip. Use “Remove gaps” or move it next to the previous clip to add a transition.</p>

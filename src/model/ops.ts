@@ -61,6 +61,28 @@ export const TRANSITION_DIRECTIONS: readonly TransitionDirection[] = ['left', 'r
 /** Transitions whose motion has a direction. */
 export const transitionHasDirection = (k: TransitionKind): boolean => k === 'slide' || k === 'push' || k === 'wipe';
 
+/**
+ * How a transition of `d` frames sits on its cut, like CapCut's: centred on the join, `before` frames
+ * over the end of the outgoing clip and `after` frames over the start of the incoming one. Nothing
+ * moves on the timeline; each clip plays on past the cut (into its handle) for the other half.
+ */
+export function transitionHalves(d: Ticks): { before: Ticks; after: Ticks } {
+  const before = Math.floor(d / 2);
+  return { before, after: d - before };
+}
+
+/**
+ * Footage a clip has past its edges, in timeline frames at its speed: `pre` before its start, `post`
+ * after its end. Stills (images, freeze frames) never run out.
+ */
+export function clipHandles(clip: Clip, asset: Pick<Asset, 'kind' | 'durationTicks'>): { pre: number; post: number } {
+  if (asset.kind === 'image' || clip.freezeTicks !== null) return { pre: Infinity, post: Infinity };
+  const limit = asset.durationTicks;
+  const before = clip.reversed ? limit - clip.outTicks : clip.inTicks;
+  const after = clip.reversed ? clip.inTicks : limit - clip.outTicks;
+  return { pre: Math.max(0, Math.floor(before / clip.speed + 1e-6)), post: Math.max(0, Math.floor(after / clip.speed + 1e-6)) };
+}
+
 export const DEFAULT_TRANSFORM: Transform = { x: 0.5, y: 0.5, scale: 1, rotation: 0, flipH: false, flipV: false, stretch: 1 };
 export const DEFAULT_CANVAS: ClipCanvas = { kind: 'none', color: '#000000', blur: 2 };
 
@@ -258,14 +280,15 @@ export function layoutProblem(clips: Clip[]): string | null {
     }
     const prev = clips[i - 1];
     const overlap = clipEnd(prev) - c.startTicks;
+    if (overlap > 0) return 'Clips on the same track cannot overlap.';
     const d = c.transitionIn?.durationTicks ?? 0;
     if (d > 0) {
-      if (overlap !== d) return 'A transition must overlap the previous clip exactly.';
-      if (d >= clipDuration(prev) || d >= clipDuration(c)) return 'A transition must be shorter than both clips.';
-      const prevD = prev.transitionIn?.durationTicks ?? 0;
-      if (prevD + d > clipDuration(prev)) return 'Transitions on the same clip cannot overlap each other.';
-    } else if (overlap > 0) {
-      return 'Clips on the same track cannot overlap.';
+      if (overlap !== 0) return 'A transition needs the two clips to touch.';
+      // Each half covers part of one clip; the previous clip's own incoming half covers its start.
+      const { before, after } = transitionHalves(d);
+      const prevAfter = prev.transitionIn ? transitionHalves(prev.transitionIn.durationTicks).after : 0;
+      if (before + prevAfter > clipDuration(prev)) return 'Transitions on the same clip cannot overlap each other.';
+      if (after > clipDuration(c)) return 'A transition must fit inside the clips it joins.';
     }
   }
   return null;
@@ -517,11 +540,11 @@ export function setClipSource(doc: ProjectDoc, clipId: string, inTicks: Ticks, o
 export function splitClip(doc: ProjectDoc, clipId: string, at: Ticks): { doc: ProjectDoc; rightId: string } {
   const clip = getClip(doc, clipId);
   if (!(at > clip.startTicks && at < clipEnd(clip))) throw new EditError('Move the playhead inside the clip to split it.');
-  if (clip.transitionIn && at < clip.startTicks + clip.transitionIn.durationTicks) {
+  if (clip.transitionIn && at < clip.startTicks + transitionHalves(clip.transitionIn.durationTicks).after) {
     throw new EditError('Cannot split inside a transition.');
   }
   const f = follower(doc, clip);
-  if (f && f.transitionIn && at > clipEnd(clip) - f.transitionIn.durationTicks) {
+  if (f && f.transitionIn && at > clipEnd(clip) - transitionHalves(f.transitionIn.durationTicks).before) {
     throw new EditError('Cannot split inside a transition.');
   }
   const offset = at - clip.startTicks;
@@ -596,8 +619,7 @@ export function rippleDelete(doc: ProjectDoc, clipId: string): ProjectDoc {
   const prev = list[i - 1];
   const after = list.slice(i + 1);
   const anchor = Math.max(prev ? clipEnd(prev) : 0, clip.startTicks);
-  const nextOverlap = after[0]?.transitionIn?.durationTicks ?? 0;
-  const shift = Math.max(0, clipEnd(clip) - nextOverlap - anchor);
+  const shift = Math.max(0, clipEnd(clip) - anchor);
   const shifted = after.map((c, k) => ({
     ...c,
     startTicks: c.startTicks - shift,
@@ -608,15 +630,14 @@ export function rippleDelete(doc: ProjectDoc, clipId: string): ProjectDoc {
   return finalize(forgetDetachedFrom({ ...doc, clips: remaining.map((c) => map.get(c.id) ?? c) }, new Set([clipId])), [clip.trackId]);
 }
 
-/** Close every gap on the given tracks (all video/audio tracks when omitted), keeping crossfades. */
+/** Close every gap on the given tracks (all video/audio tracks when omitted), keeping transitions. */
 export function removeGaps(doc: ProjectDoc, trackIds?: readonly string[]): ProjectDoc {
   const ids = trackIds ?? doc.tracks.map((t) => t.id);
   const updates: Clip[] = [];
   for (const tid of ids) {
     let cursor = 0;
     trackClips(doc, tid).forEach((c, i) => {
-      const d = i > 0 ? c.transitionIn?.durationTicks ?? 0 : 0;
-      const start = Math.max(0, cursor - d);
+      const start = cursor;
       if (start !== c.startTicks || (i === 0 && c.transitionIn)) {
         updates.push({ ...c, startTicks: start, transitionIn: i === 0 ? null : c.transitionIn });
       }
@@ -643,8 +664,42 @@ export interface TransitionStyle {
 }
 
 /**
+ * Longest transition (frames) the cut into `clipId` can take: up to MAX_TRANSITION_SEC, with each half
+ * fitting in its clip beside any transition already on that clip's other end. 0 when there is no cut
+ * (no previous clip, or a gap).
+ */
+export function maxTransitionTicks(doc: ProjectDoc, clipId: string): Ticks {
+  const clip = getClip(doc, clipId);
+  const { prev, next } = neighbors(doc, clip);
+  if (!prev || clipEnd(prev) !== clip.startTicks) return 0;
+  const prevAfter = prev.transitionIn ? transitionHalves(prev.transitionIn.durationTicks).after : 0;
+  const nextBefore = next?.transitionIn ? transitionHalves(next.transitionIn.durationTicks).before : 0;
+  // floor(d/2) ≤ X  ⇔  d ≤ 2X + 1;   ceil(d/2) ≤ Y  ⇔  d ≤ 2Y.
+  const x = clipDuration(prev) - prevAfter;
+  const y = clipDuration(clip) - nextBefore;
+  if (x < 0 || y < 1) return 0;
+  return Math.max(0, Math.min(MAX_TRANSITION_SEC * doc.project.fps, 2 * x + 1, 2 * y));
+}
+
+/**
+ * Frames of a transition that have no footage behind them and repeat a clip's edge frame instead
+ * (CapCut's "duplicate frames"): `outgoing` at the end of the previous clip, `incoming` at the start
+ * of `clipId`. Both 0 when the clips have enough footage past the cut.
+ */
+export function transitionDuplicateFrames(doc: ProjectDoc, clipId: string, durationTicks?: Ticks): { outgoing: number; incoming: number } {
+  const clip = getClip(doc, clipId);
+  const d = durationTicks ?? clip.transitionIn?.durationTicks ?? 0;
+  const { prev } = neighbors(doc, clip);
+  if (!prev || d <= 0) return { outgoing: 0, incoming: 0 };
+  const { before, after } = transitionHalves(d);
+  const outgoing = Math.max(0, after - clipHandles(prev, getAsset(doc, prev.assetId)).post);
+  const incoming = Math.max(0, before - clipHandles(clip, getAsset(doc, clip.assetId)).pre);
+  return { outgoing, incoming };
+}
+
+/**
  * Add, change or remove (durationTicks = 0) the transition into `clipId` from the previous clip on
- * its track. The clip and everything after it shift so the two clips overlap by exactly the duration.
+ * its track. Nothing moves: the transition plays across the cut (see `transitionHalves`).
  * `style` picks the kind and direction (defaults: the current ones, else a crossfade).
  */
 export function setTransition(doc: ProjectDoc, clipId: string, durationTicks: Ticks, style: Partial<TransitionStyle> = {}): ProjectDoc {
@@ -659,29 +714,19 @@ export function setTransition(doc: ProjectDoc, clipId: string, durationTicks: Ti
   const { prev } = neighbors(doc, clip);
   if (durationTicks > 0) {
     if (!prev) throw new EditError('A transition needs a clip right before this one on the same track.');
-    if (current === 0 && clipEnd(prev) !== clip.startTicks) {
+    if (clipEnd(prev) !== clip.startTicks) {
       throw new EditError('The clips must touch for a transition. Use “Remove gaps” or move the clip next to the previous one.');
     }
     if (kind !== 'crossfade' && getTrack(doc, clip.trackId).kind === 'audio') throw new EditError('Audio clips can only crossfade.');
     const maxD = MAX_TRANSITION_SEC * doc.project.fps;
     if (durationTicks > maxD) throw new EditError(`A transition can be at most ${MAX_TRANSITION_SEC} seconds.`);
     if ((kind === 'dipBlack' || kind === 'dipWhite') && durationTicks < 2) throw new EditError('A dip transition needs at least 2 frames.');
-    const prevD = prev.transitionIn?.durationTicks ?? 0;
-    const f = follower(doc, clip);
-    const followD = f?.transitionIn?.durationTicks ?? 0;
-    if (durationTicks >= clipDuration(prev) || durationTicks >= clipDuration(clip)) {
-      throw new EditError('The transition must be shorter than both clips.');
-    }
-    if (durationTicks + prevD > clipDuration(prev) || durationTicks + followD > clipDuration(clip)) {
-      throw new EditError('That transition would overlap another transition on the same clip.');
+    if (durationTicks > maxTransitionTicks(doc, clipId)) {
+      throw new EditError('These clips are too short for a transition that long (or it would run into another transition).');
     }
   }
-  const shifted = shiftFrom(doc, clip, -(durationTicks - current));
-  const updated: Clip = {
-    ...getClip(shifted, clipId),
-    transitionIn: durationTicks > 0 ? { kind, durationTicks, direction } : null,
-  };
-  return finalize(replaceClips(shifted, [updated]), [clip.trackId]);
+  const updated: Clip = { ...clip, transitionIn: durationTicks > 0 ? { kind, durationTicks, direction } : null };
+  return finalize(replaceClips(doc, [updated]), [clip.trackId]);
 }
 
 /**
@@ -728,7 +773,7 @@ export function reorderClip(doc: ProjectDoc, clipId: string, direction: -1 | 1):
   const idx0 = list0.findIndex((c) => c.id === clipId);
   const other0 = list0[idx0 + direction];
   if (!other0) throw new EditError(direction < 0 ? 'This is already the first clip on the track.' : 'This is already the last clip on the track.');
-  // Remove crossfades touching the pair first (shifting later clips back out to keep content intact).
+  // Remove the transitions touching the pair first (they belong to the old order).
   for (const id of [clipId, other0.id]) {
     const c = getClip(working, id);
     if (c.transitionIn) working = setTransition(working, id, 0);

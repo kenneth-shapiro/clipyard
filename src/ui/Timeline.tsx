@@ -568,6 +568,8 @@ function ClipItem({
   const stripPath = clip.audioOnly ? asset.wavePath : isFreeze ? asset.thumbPath ?? asset.stripPath : asset.stripPath;
   const strip = stripPath && !offline ? backend.mediaUrl(stripPath) : null;
   const xf = clip.transitionIn?.durationTicks ?? 0;
+  // The transition straddles the cut at this clip's left edge: `xfBefore` frames over the previous clip.
+  const xfBefore = xf ? ops.transitionHalves(xf).before : 0;
   const audible = asset.hasAudio && !clip.muted && !muted && !clip.audioDetached && !isFreeze;
   // The clip's own sound: a volume line to drag (dimmed while the clip or its track is muted).
   const hasVolume = asset.hasAudio && !clip.audioDetached && !isFreeze;
@@ -622,15 +624,15 @@ function ClipItem({
             ))}
           </span>
         )}
-        {xf > 0 && <span className={`xfade xf-${clip.transitionIn!.kind}`} style={{ width: xf * pxPerTick }} aria-hidden="true" />}
         {offline && <span className="offline-tag">Offline</span>}
       </button>
       {hasVolume && <VolumeLine clip={clip} asset={asset} kind={viewKind === 'audio' ? 'audio' : 'video'} w={w} pxPerTick={pxPerTick} dim={!audible} offline={offline} />}
+      {xf > 0 && <span className={`xfade xf-${clip.transitionIn!.kind}`} style={{ left: -xfBefore * pxPerTick, width: xf * pxPerTick }} aria-hidden="true" />}
       {xf > 0 && (
-        // The transition is its own item, like CapCut's: click it to edit or delete it.
+        // The transition is its own item, like CapCut's: it sits on the cut; click it to edit or delete it.
         <button
           className={`tr-chip${transitionSelected ? ' on' : ''}`}
-          style={{ left: Math.max(0, (xf * pxPerTick) / 2 - 11) }}
+          style={{ left: -11 }}
           aria-label={`${transitionName} transition, ${formatTimecode(xf, fps)} long`}
           aria-pressed={transitionSelected}
           title={`${transitionName} · ${formatTimecode(xf, fps)} — click to edit`}

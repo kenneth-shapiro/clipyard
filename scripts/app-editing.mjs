@@ -215,12 +215,15 @@ async function main() {
     const ffmpeg = await app.evaluate(`return window.__clipyard.store.get().ffmpeg.tools.ffmpeg;`);
     const probes = await app.evaluate(`${C}
       const list = c.ops.trackClips(D(), clip('${ids.a}').trackId);
+      // Transitions are centred on their cuts: k < 0 is before the cut, k = 0 is the middle.
       const at = (i, k) => list[i].startTicks + k;
       return [
-        { name: 'push', f: at(1, 6) },
+        { name: 'push (mid-way, the 2× pulse repeating its last frame)', f: at(1, 0) },
         { name: 'rotated, mirrored, reversed', f: at(1, 40) },
-        { name: 'wipe', f: at(2, 5) },
-        { name: 'freeze + dip', f: at(3, 3) },
+        { name: 'wipe from a repeated first frame', f: at(2, -3) },
+        { name: 'wipe', f: at(2, 0) },
+        { name: 'wipe over the reversed clip repeating its last frame', f: at(2, 3) },
+        { name: 'dip into a freeze, outgoing clip playing past its cut', f: at(3, -2) },
         { name: 'picture fade-out', f: c.ops.clipEnd(list[4]) - 7 },
       ];`);
     for (const p of probes) {

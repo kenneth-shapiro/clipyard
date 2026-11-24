@@ -576,6 +576,10 @@ fade=t=in:s=0:n={h}:alpha=1,fade=t=out:s={h}:n={}:alpha=1,setpts=PTS+{}/({fps}*T
             if freeze {
                 timing.push_str(",trim=end_frame=1");
             }
+            // A transition reaching past the start of the footage repeats the first frame.
+            if l.hold_in_ticks > 0 {
+                timing.push_str(&format!(",tpad=start={}:start_mode=clone", l.hold_in_ticks));
+            }
             timing.push_str(&format!(",tpad=stop=-1:stop_mode=clone,trim=end_frame={frames},setpts=PTS-STARTPTS,crop={}:{}:{}:{}", l.crop.w, l.crop.h, l.crop.x, l.crop.y));
             let mut c = Chain { g: &mut g, cur: timing, prefix: format!("L{i}"), n: 0 };
             match &l.blur_fill {
@@ -881,6 +885,7 @@ mod tests {
             end_ticks: 120,
             src_start_sec: 0.5,
             rate: 1.0,
+            hold_in_ticks: 0,
             crop: Rect { x: 0, y: 0, w: 1280, h: 720 },
             size: Size { w: 1080, h: 608 },
             rect: Rect { x: 0, y: 656, w: 1080, h: 608 },
@@ -1013,6 +1018,24 @@ mod tests {
         let args = args_of(&c);
         let t = args.iter().position(|a| a == "-t").unwrap();
         assert_eq!(args[t + 1], "7.000", "2× needs 6 s of source for 3 s of timeline, plus margin");
+    }
+
+    #[test]
+    fn repeats_the_first_frame_where_a_transition_runs_past_the_footage() {
+        let mut p = plan();
+        p.video[0].hold_in_ticks = 4;
+        p.validate().unwrap();
+        let c = compile_graph(&p);
+        assert!(
+            c.graph.contains(",fps=30,tpad=start=4:start_mode=clone,tpad=stop=-1:stop_mode=clone,trim=end_frame=90"),
+            "4 repeated frames, then the footage (the end clones its last frame as it runs out)"
+        );
+        // A still has nothing to run out of; a hold as long as the layer is malformed.
+        p.video[0].kind = "image".into();
+        assert!(p.validate().is_err());
+        p.video[0].kind = "video".into();
+        p.video[0].hold_in_ticks = 90;
+        assert!(p.validate().is_err());
     }
 
     #[test]

@@ -163,18 +163,19 @@ describe('transitions', () => {
   it('dip to black hides the outgoing clip at the midpoint behind a colour layer', () => {
     const { doc: d0, a, b } = twoClips();
     const doc = ops.setTransition(d0, b, 10, { kind: 'dipBlack' });
-    expect(clipOf(doc, b).startTicks).toBe(50);
+    // Nothing moves: the dip is centred on the cut at frame 60.
+    expect(clipOf(doc, b).startTicks).toBe(60);
     const comp = buildComposition(doc);
     const la = comp.video.find((l) => l.clipId === a)!;
     const lb = comp.video.find((l) => l.clipId === b)!;
     const solid = comp.video.find((l) => l.kind === 'solid')!;
-    expect(solid).toMatchObject({ startTicks: 50, endTicks: 60, color: '#000000' });
+    expect(solid).toMatchObject({ startTicks: 55, endTicks: 65, color: '#000000' });
     expect(comp.video.indexOf(solid)).toBe(comp.video.indexOf(lb) + 1);
-    expect([videoAlpha(lb, 50), videoAlpha(lb, 54), videoAlpha(lb, 55)]).toEqual([0, 0, 1]);
-    expect([videoAlpha(la, 54), videoAlpha(la, 55)]).toEqual([1, 0]);
-    expect(videoAlpha(solid, 50)).toBe(0);
-    expect(videoAlpha(solid, 55)).toBe(1);
-    expect(videoAlpha(solid, 59)).toBeCloseTo(0.2, 9);
+    expect([videoAlpha(lb, 55), videoAlpha(lb, 59), videoAlpha(lb, 60)]).toEqual([0, 0, 1]);
+    expect([videoAlpha(la, 59), videoAlpha(la, 60)]).toEqual([1, 0]);
+    expect(videoAlpha(solid, 55)).toBe(0);
+    expect(videoAlpha(solid, 60)).toBe(1);
+    expect(videoAlpha(solid, 64)).toBeCloseTo(0.2, 9);
     expect(() => ops.setTransition(d0, b, 1, { kind: 'dipWhite' })).toThrow(/2 frames/);
   });
 
@@ -182,16 +183,17 @@ describe('transitions', () => {
     const { doc: d0, a, b } = twoClips();
     const slide = buildComposition(ops.setTransition(d0, b, 10, { kind: 'slide', direction: 'left' }));
     const lb = slide.video.find((l) => l.clipId === b)!;
-    expect(layerOffset(lb, 50, 1080, 1920).dx).toBe(1080);
-    expect(layerOffset(lb, 55, 1080, 1920).dx).toBe(540);
-    expect(layerOffset(lb, 60, 1080, 1920).dx).toBe(0);
+    // The 10-frame window runs from 55 to 65, centred on the cut at 60.
+    expect(layerOffset(lb, 55, 1080, 1920).dx).toBe(1080);
+    expect(layerOffset(lb, 60, 1080, 1920).dx).toBe(540);
+    expect(layerOffset(lb, 65, 1080, 1920).dx).toBe(0);
     const push = buildComposition(ops.setTransition(d0, b, 10, { kind: 'push', direction: 'up' }));
     const pa = push.video.find((l) => l.clipId === a)!;
-    expect(layerOffset(pa, 55, 1080, 1920).dy).toBe(-960);
+    expect(layerOffset(pa, 60, 1080, 1920).dy).toBe(-960);
     const wipe = buildComposition(ops.setTransition(d0, b, 10, { kind: 'wipe', direction: 'right' }));
     const wb = wipe.video.find((l) => l.clipId === b)!;
-    expect(wipeCut(wb, 55, 1080, 1920)).toEqual({ axis: 'x', keep: 'start', cut: 540 });
-    expect(wipeCut(wb, 60, 1080, 1920)!.cut).toBe(1080);
+    expect(wipeCut(wb, 60, 1080, 1920)).toEqual({ axis: 'x', keep: 'start', cut: 540 });
+    expect(wipeCut(wb, 65, 1080, 1920)!.cut).toBe(1080);
     // Changing the kind keeps the length; the direction is kept when switching kinds.
     const changed = ops.setTransition(ops.setTransition(d0, b, 10, { kind: 'slide', direction: 'down' }), b, 10, { kind: 'wipe' });
     expect(clipOf(changed, b).transitionIn).toEqual({ kind: 'wipe', durationTicks: 10, direction: 'down' });
@@ -201,7 +203,7 @@ describe('transitions', () => {
     const { doc: d0, b, c } = twoClips();
     const r = ops.applyTransitionToTrack(d0, clipOf(d0, b).trackId, 10, { kind: 'push', direction: 'left' });
     expect(r).toMatchObject({ applied: 2, skipped: 0 });
-    expect(clipOf(r.doc, c).startTicks).toBe(100);
+    expect(clipOf(r.doc, c).startTicks).toBe(120);
     valid(r.doc);
   });
 
@@ -288,12 +290,59 @@ describe('project file v2', () => {
     for (const c of raw.doc.clips) {
       for (const k of ['speed', 'keepPitch', 'freezeTicks', 'reversed', 'opacity', 'videoFadeInTicks', 'videoFadeOutTicks', 'denoise', 'audioDetached', 'audioOnly', 'detachedFrom']) delete c[k];
       c.transform = { x: c.transform.x, y: c.transform.y, scale: c.transform.scale };
-      if (c.transitionIn) c.transitionIn = { kind: 'crossfade', durationTicks: c.transitionIn.durationTicks };
+      if (c.transitionIn) {
+        c.transitionIn = { kind: 'crossfade', durationTicks: c.transitionIn.durationTicks };
+        // Back then a crossfade overlapped the clips: B started 10 frames before A ended.
+        c.startTicks -= 10;
+      }
     }
     for (const x of raw.doc.assets) delete x.wavePath;
     const { doc: back } = parseProject(JSON.stringify(raw));
-    expect(back.clips).toEqual(doc.clips);
+    // The overlap becomes a cut at its middle (frame 55), both clips trimmed back to it.
+    const at55 = (c: (typeof doc.clips)[number]) => (c.id === a.clipId ? { ...c, outTicks: 55 } : c.id === b.clipId ? { ...c, startTicks: 55, inTicks: 5 } : c);
+    expect(back.clips).toEqual(doc.clips.map(at55));
     expect(back.assets.every((x) => x.wavePath === null)).toBe(true);
+  });
+
+  it('upgrades version 3 transitions without changing a single frame', () => {
+    const { doc: d0, assets } = docWithAssets(3, { durationSec: 4 }); // 120 frames of media each
+    let doc = d0;
+    const ids: string[] = [];
+    for (const asset of assets) {
+      const r = ops.addClip(doc, asset.id);
+      ids.push(r.clipId);
+      doc = r.doc;
+    }
+    // Every clip keeps footage past its cut points; the middle one plays backwards at 2×.
+    doc = ops.setClipSource(doc, ids[0], 0, 90);
+    doc = ops.setClipSource(doc, ids[1], 20, 100);
+    doc = ops.setClipSource(doc, ids[2], 20, 110);
+    doc = ops.removeGaps(doc);
+    doc = ops.setReversed(ops.setSpeed(doc, ids[1], 2), ids[1], true);
+    doc = ops.setTransition(doc, ids[1], 12, { kind: 'push', direction: 'up' });
+    doc = ops.setTransition(doc, ids[2], 9, { kind: 'dipWhite' });
+    expect(ops.transitionDuplicateFrames(doc, ids[1])).toEqual({ outgoing: 0, incoming: 0 });
+    expect(ops.transitionDuplicateFrames(doc, ids[2])).toEqual({ outgoing: 0, incoming: 0 });
+    const now = buildComposition(doc);
+    // The same edit in a version-3 file: each clip after a transition started `d` frames early,
+    // overlapping its predecessor, with the overlapped footage part of both clips.
+    const old = JSON.parse(serializeProject(doc, null));
+    old.version = 3;
+    const byId = (id: string) => old.doc.clips.find((c: { id: string }) => c.id === id);
+    const extend = (id: string, end: 'start' | 'end', n: number) => {
+      const c = byId(id);
+      if ((end === 'start') !== c.reversed) c.inTicks -= n * c.speed;
+      else c.outTicks += n * c.speed;
+      if (end === 'start') c.startTicks -= n;
+    };
+    for (const [id, d] of [[ids[1], 12], [ids[2], 9]] as const) {
+      extend(ids[ids.indexOf(id) - 1], 'end', d - Math.floor(d / 2));
+      extend(id, 'start', Math.floor(d / 2));
+    }
+    expect(byId(ids[1]).startTicks).toBe(84);
+    const { doc: back } = parseProject(JSON.stringify(old));
+    expect(back.clips).toEqual(doc.clips);
+    expect(buildComposition(back)).toEqual(now);
   });
 
   it('round-trips every new clip setting', () => {
