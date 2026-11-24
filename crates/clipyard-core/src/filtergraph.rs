@@ -14,7 +14,7 @@
 //! colour, key, LUT, vignette and mask steps are the ones described in `src/model/look.ts`.
 
 use crate::ffmpeg::FfmpegTools;
-use crate::plan::{Curve, Effects, Keyframe, Motion, RenderPlan, Size, Transition, VideoLayer};
+use crate::plan::{Curve, Effects, Keyframe, Motion, RenderPlan, Size, Sprite, Transition, VideoLayer};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -116,6 +116,20 @@ pub fn kf_expr(track: &[Keyframe], k: &str) -> String {
         s = format!("if(lt({k},{}),{seg},{s})", b.t);
     }
     format!("if(lt({k},{}),{},{s})", track[0].t, n9(track[0].v))
+}
+
+/// `crop` showing a text sheet's current cell: the cell index at overlay frame `n` is the first
+/// run's cell plus each later run's change, switched on at its frame.
+fn sprite_crop(sp: &Sprite) -> String {
+    let mut idx = sp.runs[0].1.to_string();
+    for w in sp.runs.windows(2) {
+        let d = w[1].1 as i64 - w[0].1 as i64;
+        if d != 0 {
+            idx.push_str(&format!("+gte(n,{})*({d})", w[1].0));
+        }
+    }
+    let (c, cw, ch) = (sp.cols, sp.cell_w, sp.cell_h);
+    format!("crop=w={cw}:h={ch}:x='{cw}*mod({idx},{c})':y='{ch}*floor(({idx})/{c})':exact=1")
 }
 
 /// The same curve evaluated here (used where FFmpeg needs per-frame values, e.g. `sendcmd`).
@@ -769,17 +783,48 @@ fade=t=in:s=0:n={h}:alpha=1,fade=t=out:s={h}:n={}:alpha=1,setpts=PTS+{}/({fps}*T
         input += 1;
     }
 
-    // Text overlays and captions (PNG rasterised by the UI's shared text renderer).
+    // Text overlays and captions (PNG rasterised by the UI's shared text renderer). The picture is
+    // decoded once and repeated; a sheet of states is cropped to the current cell; movement uses
+    // the same keyframe expressions as clips, evaluated on timeline time.
     for (j, (o, png)) in plan.overlays.iter().zip(prep.overlay_pngs).enumerate() {
         let frames = o.end_ticks - o.start_ticks;
-        let margin = frames as f64 / fps as f64 + 1.0;
-        args.extend([os("-loop"), os("1"), os("-framerate"), os(fps.to_string()), os("-t"), os(format!("{margin:.3}")), os("-i"), png.as_os_str().to_owned()]);
-        g.push(format!(
-            "[{input}:v]format=rgba,trim=end_frame={frames},setpts=PTS-STARTPTS+{}/({fps}*TB)[t{j}]",
-            o.start_ticks
-        ));
+        args.extend([os("-i"), png.as_os_str().to_owned()]);
+        let mut chain = format!("[{input}:v]format=rgba,loop=loop=-1:size=1,setpts=N/({fps}*TB),trim=end_frame={frames}");
+        let (mut w, mut h) = (o.w, o.h);
+        if let Some(sp) = &o.sprite {
+            chain.push_str(&format!(",{}", sprite_crop(sp)));
+            (w, h) = (sp.cell_w as i64, sp.cell_h as i64);
+        }
+        chain.push_str(&format!(",setpts=PTS-STARTPTS+{}/({fps}*TB)", o.start_ticks));
+        let (x, y) = match &o.motion {
+            None => (o.x.to_string(), o.y.to_string()),
+            Some(m) => {
+                let k = layer_frame(fps, m.origin_ticks);
+                let (mut bw, mut bh) = (w, h);
+                if let Some(r) = &m.rotation {
+                    let d = 2 * ((((w * w + h * h) as f64).sqrt() / 2.0).ceil() as i64);
+                    chain.push_str(&format!(",rotate=a='({})*PI/180':ow={d}:oh={d}:fillcolor=black@0:bilinear=1", kf_expr(r, &k)));
+                    (bw, bh) = (d, d);
+                }
+                // Opacity values are listed per overlay frame, so its keyframes count from the overlay start.
+                let shift = (o.start_ticks - m.origin_ticks) as i64;
+                let op = m.opacity.as_ref().map(|t| t.iter().map(|kf| Keyframe { t: kf.t - shift, ..kf.clone() }).collect::<Vec<_>>());
+                chain.push_str(&opacity_filters(&format!("top{j}"), 1.0, op.as_ref(), frames, fps, o.start_ticks));
+                if let Some(s) = &m.scale {
+                    let e = kf_expr(s, &k);
+                    let smax = n9(m.s_max);
+                    chain.push_str(&format!(
+                        ",scale=w='max(2,2*floor({bw}*({e})/{smax}/2+0.5))':h='max(2,2*floor({bh}*({e})/{smax}/2+0.5))':eval=frame:flags=bicubic"
+                    ));
+                }
+                let (cx, cy) = (o.x as f64 + o.w as f64 / 2.0, o.y as f64 + o.h as f64 / 2.0);
+                let off = |t: &Option<Vec<Keyframe>>| t.as_ref().map(|t| kf_expr(t, &k)).unwrap_or_else(|| "0".into());
+                (format!("'{}+({})-overlay_w/2'", n9(cx), off(&m.x)), format!("'{}+({})-overlay_h/2'", n9(cy), off(&m.y)))
+            }
+        };
+        g.push(format!("{chain}[t{j}]"));
         let next = format!("tb{j}");
-        g.push(format!("[{base}][t{j}]overlay=x={}:y={}:eof_action=pass:repeatlast=0:format=auto[{next}]", o.x, o.y));
+        g.push(format!("[{base}][t{j}]overlay=x={x}:y={y}:eof_action=pass:repeatlast=0:format=auto[{next}]"));
         base = next;
         input += 1;
     }
@@ -941,7 +986,7 @@ mod tests {
                 volume_keys: None,
             }],
             adjust: vec![],
-            overlays: vec![Overlay { id: "t".into(), start_ticks: 0, end_ticks: 60, x: 10, y: 20, w: 100, h: 50, png_base64: None, png_path: Some("t.png".into()) }],
+            overlays: vec![Overlay { id: "t".into(), start_ticks: 0, end_ticks: 60, x: 10, y: 20, w: 100, h: 50, png_base64: None, png_path: Some("t.png".into()), sprite: None, motion: None }],
             output: output(),
         }
     }

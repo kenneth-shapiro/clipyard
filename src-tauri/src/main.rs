@@ -34,6 +34,10 @@ fn main() {
             commands::open_output,
             commands::reveal_output,
             commands::app_info,
+            commands::speech_status,
+            commands::install_speech,
+            commands::remove_speech_model,
+            commands::start_transcription,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Clipyard");

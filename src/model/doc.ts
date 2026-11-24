@@ -1,3 +1,5 @@
+import { NO_TEXT_ANIMATIONS } from './textAnimations';
+import { defaultTextStyle } from './textStyle';
 import type { AspectPreset, CaptionStyle, ProjectDoc, Track, TrackKind } from './types';
 
 export type ResolutionPreset = '720p' | '1080p' | '1440p';
@@ -77,11 +79,13 @@ export function resolutionOptions(aspect: AspectPreset): Array<{ value: Resoluti
 export function defaultCaptionStyle(height: number): CaptionStyle {
   return {
     enabled: true,
-    fontSize: Math.round(height * 0.035),
-    color: '#ffffff',
-    boxColor: '#000000',
-    boxOpacity: 0.55,
+    style: defaultTextStyle(Math.round(height * 0.035), {
+      shadow: null,
+      background: { color: '#000000', opacity: 0.55, roundness: 0.22, padding: 40 },
+    }),
     bottomMargin: 0.12,
+    highlight: null,
+    anim: NO_TEXT_ANIMATIONS(),
   };
 }
 

@@ -255,7 +255,7 @@ describe('export options and canvas shapes', () => {
     const t = ops.addText(d0, 0, 'Hi');
     const comp = buildComposition(t.doc, { width: 2160, height: 3840 });
     expect(comp.width).toBe(2160);
-    expect(comp.overlays[0].spec.fontSize).toBe(Math.round(t.doc.textOverlays[0].fontSize * 2));
+    expect(comp.overlays[0].spec.style.fontSize).toBe(Math.round(t.doc.textOverlays[0].style.fontSize * 2));
     expect(comp.video[0].size.w).toBe(2160);
   });
 
@@ -284,7 +284,7 @@ describe('project file v3', () => {
     const text = serializeProject(doc, null);
     const back = parseProject(text).doc;
     expect(serializeProject(back, null).replace(/"savedAt": "[^"]+"/, '')).toBe(text.replace(/"savedAt": "[^"]+"/, ''));
-    expect(PROJECT_FILE_VERSION).toBe(5);
+    expect(PROJECT_FILE_VERSION).toBe(6);
     // A version-2 file (no batch A fields) opens with everything off.
     const v2 = JSON.parse(text);
     v2.version = 2;

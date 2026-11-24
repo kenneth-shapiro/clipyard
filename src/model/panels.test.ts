@@ -134,7 +134,7 @@ describe('canvas, non-uniform scale and masks', () => {
 });
 
 describe('captions for export', () => {
-  const cue = (id: string, s: number, e: number): CaptionCue => ({ id, startTicks: s, endTicks: e, text: id });
+  const cue = (id: string, s: number, e: number): CaptionCue => ({ id, startTicks: s, endTicks: e, text: id, words: null, style: null });
   it('a range keeps the captions inside it, cut and timed from its start', () => {
     const cues = [cue('a', 0, 30), cue('b', 40, 90), cue('c', 100, 130)];
     expect(cuesInRange(cues, null)).toBe(cues);

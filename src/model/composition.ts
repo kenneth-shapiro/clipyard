@@ -8,6 +8,9 @@
  * expressions, `crop` expressions, `afade`), including FFmpeg's integer rounding.
  */
 import { animatedKeyframes } from './animations';
+import { activeWordAt, splitWords } from './autoCaptions';
+import { revealAt, textAnimWindows, textMotionTracks, type TextAnimWindow } from './textAnimations';
+import { applyCase, mergeStyle } from './textStyle';
 import { keyframeRange, keyframeValue, shiftKeyframes } from './keyframes';
 import {
   clarityAmount,
@@ -22,7 +25,7 @@ import {
   type CurveParams,
 } from './look';
 import { clipDuration, clipEnd, clipHandles, MAX_GAIN, trackClips, transitionHalves } from './ops';
-import type { Asset, Clip, ClipFilter, ClipLut, ColorAdjust, DenoiseLevel, Keyframe, Mask, ProjectDoc, TextAlign, Ticks, TransitionDirection, TransitionKind } from './types';
+import type { Asset, CaptionHighlight, CaptionWord, Clip, ClipFilter, ClipLut, ColorAdjust, DenoiseLevel, Keyframe, Mask, ProjectDoc, Ticks, TextStyle, TransitionDirection, TransitionKind } from './types';
 
 export interface Rect {
   x: number;
@@ -161,6 +164,7 @@ export interface AudioLayer {
 }
 
 export interface TextSpec {
+  /** The text as drawn (letter case applied). */
   text: string;
   /** Anchor point in canvas pixels. */
   anchorX: number;
@@ -168,12 +172,31 @@ export interface TextSpec {
   /** `center`: box centred on the anchor. `bottom`: box bottom edge centred on the anchor. */
   anchor: 'center' | 'bottom';
   maxWidth: number;
-  fontSize: number;
-  color: string;
-  bold: boolean;
-  align: TextAlign;
-  boxColor: string | null;
-  boxOpacity: number;
+  /** Sizes in canvas pixels (the font size is scaled for the export resolution). */
+  style: TextStyle;
+}
+
+/** What changes inside the text over time: the highlighted word (-1 = none) and how much is revealed. */
+export interface OverlayState {
+  word: number;
+  reveal: { unit: 'char' | 'word'; count: number } | null;
+}
+
+export const FULL_STATE: OverlayState = { word: -1, reveal: null };
+
+/**
+ * Text movement as keyframes (frames from the text's start): `x`/`y` are offsets in canvas
+ * pixels, `scale` and `opacity` factors, `rotation` degrees. The export turns the same
+ * keyframes into FFmpeg expressions.
+ */
+export interface OverlayMotion {
+  x: Keyframe[] | null;
+  y: Keyframe[] | null;
+  scale: Keyframe[] | null;
+  rotation: Keyframe[] | null;
+  opacity: Keyframe[] | null;
+  /** Largest scale reached (the text is drawn at that size and scaled down per frame). */
+  sMax: number;
 }
 
 export interface OverlayItem {
@@ -182,6 +205,12 @@ export interface OverlayItem {
   startTicks: Ticks;
   endTicks: Ticks;
   spec: TextSpec;
+  /** Word timings that drive the highlight (frames from the start), or null. */
+  words: CaptionWord[] | null;
+  highlight: CaptionHighlight | null;
+  /** In / Out / Loop animations placed in the text's time. */
+  windows: TextAnimWindow[];
+  motion: OverlayMotion | null;
 }
 
 export interface Composition {
@@ -512,49 +541,44 @@ export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {})
 
   const overlays: OverlayItem[] = [];
   const maxWidth = Math.round(W * 0.9);
-  const font = (px: number) => (k === 1 ? px : Math.max(1, Math.round(px * k)));
+  const sized = (st: TextStyle): TextStyle => (k === 1 ? st : { ...st, fontSize: Math.max(1, Math.round(st.fontSize * k)) });
   for (const t of doc.textOverlays) {
+    const style = sized(t.style);
+    const windows = textAnimWindows(t.anim, t.endTicks - t.startTicks);
     overlays.push({
       id: t.id,
       kind: 'text',
       startTicks: t.startTicks,
       endTicks: t.endTicks,
-      spec: {
-        text: t.text,
-        anchorX: Math.round(t.x * W),
-        anchorY: Math.round(t.y * H),
-        anchor: 'center',
-        maxWidth,
-        fontSize: font(t.fontSize),
-        color: t.color,
-        bold: t.bold,
-        align: t.align,
-        boxColor: t.boxColor,
-        boxOpacity: t.boxOpacity,
-      },
+      spec: { text: applyCase(t.text, style.textCase), anchorX: Math.round(t.x * W), anchorY: Math.round(t.y * H), anchor: 'center', maxWidth, style },
+      words: null,
+      highlight: null,
+      windows,
+      motion: overlayMotion(windows, style.fontSize),
     });
   }
   if (doc.captionStyle.enabled) {
     const s = doc.captionStyle;
     for (const q of doc.captions) {
+      const style = sized(mergeStyle(s.style, q.style));
+      const windows = textAnimWindows(s.anim, q.endTicks - q.startTicks);
       overlays.push({
         id: q.id,
         kind: 'caption',
         startTicks: q.startTicks,
         endTicks: q.endTicks,
         spec: {
-          text: q.text,
+          text: applyCase(q.text, style.textCase),
           anchorX: Math.round(W / 2),
           anchorY: Math.round(H * (1 - s.bottomMargin)),
           anchor: 'bottom',
           maxWidth: Math.round(W * 0.86),
-          fontSize: font(s.fontSize),
-          color: s.color,
-          bold: true,
-          align: 'center',
-          boxColor: s.boxColor,
-          boxOpacity: s.boxOpacity,
+          style,
         },
+        words: s.highlight && q.words?.length ? q.words : null,
+        highlight: q.words?.length ? s.highlight : null,
+        windows,
+        motion: overlayMotion(windows, style.fontSize),
       });
     }
   }
@@ -570,6 +594,74 @@ export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {})
 }
 
 export const isActive = (l: { startTicks: Ticks; endTicks: Ticks }, f: number): boolean => f >= l.startTicks && f < l.endTicks;
+
+/** Text movement keyframes in canvas pixels for text drawn at `fontPx`, or null when it doesn't move. */
+function overlayMotion(windows: TextAnimWindow[], fontPx: number): OverlayMotion | null {
+  const t = textMotionTracks(windows);
+  if (!t) return null;
+  const px = (track: Keyframe[] | undefined) => (track ? track.map((kf) => ({ ...kf, v: Math.round(kf.v * fontPx * 100) / 100 })) : null);
+  const scale = t.scale ?? null;
+  return {
+    x: px(t.dx),
+    y: px(t.dy),
+    scale,
+    rotation: t.rotation ?? null,
+    opacity: t.opacity ?? null,
+    sMax: scale ? Math.max(1, ...scale.map((kf) => kf.v)) : 1,
+  };
+}
+
+/** Letters (not spaces) and words in drawn text, as the typewriter and word reveals count them. */
+export function textUnits(text: string): { letters: number; words: number } {
+  return { letters: Array.from(text.replace(/\s+/g, '')).length, words: splitWords(text).length };
+}
+
+/** The highlighted word and the revealed part at text frame `k`. */
+export function overlayStateAt(o: OverlayItem, k: number): OverlayState {
+  const word = o.highlight && o.words ? activeWordAt(o.words, k) : -1;
+  if (!o.windows.some((w) => w.preset.reveal)) return word < 0 ? FULL_STATE : { word, reveal: null };
+  const u = textUnits(o.spec.text);
+  return { word, reveal: revealAt(o.windows, k, u.letters, u.words) };
+}
+
+/** Movement at text frame `k` (fractional frames allowed), from the same keyframes the export uses. */
+export function overlayMotionAt(o: OverlayItem, k: number): { dx: number; dy: number; scale: number; rotation: number; opacity: number } {
+  const m = o.motion;
+  if (!m) return { dx: 0, dy: 0, scale: 1, rotation: 0, opacity: 1 };
+  const kk = Math.floor(k);
+  return {
+    dx: m.x ? keyframeValue(m.x, kk) : 0,
+    dy: m.y ? keyframeValue(m.y, kk) : 0,
+    scale: m.scale ? keyframeValue(m.scale, kk) : 1,
+    rotation: m.rotation ? keyframeValue(m.rotation, kk) : 0,
+    opacity: m.opacity ? clamp01(keyframeValue(m.opacity, kk)) : 1,
+  };
+}
+
+const stateKey = (s: OverlayState): string => `${s.word}|${s.reveal ? s.reveal.unit + s.reveal.count : ''}`;
+
+/**
+ * The text's look over its frames as runs of unchanging states: the export draws each distinct
+ * state once and switches between them at exactly these frames.
+ */
+export function overlayRuns(o: OverlayItem): { states: OverlayState[]; runs: Array<[frame: number, state: number]> } {
+  const states: OverlayState[] = [];
+  const index = new Map<string, number>();
+  const runs: Array<[number, number]> = [];
+  const dur = o.endTicks - o.startTicks;
+  for (let k = 0; k < dur; k++) {
+    const s = overlayStateAt(o, k);
+    const key = stateKey(s);
+    let i = index.get(key);
+    if (i === undefined) {
+      i = states.length;
+      states.push(s);
+      index.set(key, i);
+    }
+    if (!runs.length || runs[runs.length - 1][1] !== i) runs.push([k, i]);
+  }
+  return { states, runs };
+}
 
 // ───────────────────────────── per-frame helpers (shared with the FFmpeg graph) ─────────────────────────────
 

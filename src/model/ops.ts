@@ -15,6 +15,9 @@ import {
 } from './keyframes';
 import { animPreset, DEFAULT_ANIM_SEC, NO_ANIMATIONS } from './animations';
 import { adjustRange, DEFAULT_KEY_COLOR, filterById, NEUTRAL_ADJUST } from './look';
+import { retimeWords } from './autoCaptions';
+import { NO_TEXT_ANIMATIONS, textAnimPreset } from './textAnimations';
+import { clampTextStyle, defaultTextStyle, textStyleProblem } from './textStyle';
 import { isTick } from './ticks';
 import {
   EditError,
@@ -38,7 +41,10 @@ import {
   type Mask,
   type MaskShape,
   type ProjectDoc,
+  type TextAnimSlot,
+  type TextAnimations,
   type TextOverlay,
+  type TextStyle,
   type Ticks,
   type Track,
   type TrackKind,
@@ -1571,17 +1577,21 @@ export function addText(doc: ProjectDoc, startTicks: Ticks, text = 'Your text he
     endTicks: Math.max(0, Math.round(startTicks)) + DEFAULT_TEXT_SEC * fps,
     x: 0.5,
     y: 0.22,
-    fontSize: Math.round(Math.min(doc.project.width, doc.project.height) * 0.075),
-    color: '#ffffff',
-    bold: true,
-    align: 'center',
-    boxColor: null,
-    boxOpacity: 0.6,
+    style: defaultTextStyle(Math.round(Math.min(doc.project.width, doc.project.height) * 0.075)),
+    anim: NO_TEXT_ANIMATIONS(),
   };
   return { doc: finalize({ ...doc, textOverlays: [...doc.textOverlays, t] }), id: t.id };
 }
 
-export type TextPatch = Partial<Omit<TextOverlay, 'id'>>;
+/** Text changes; `style` merges into the current style. */
+export type TextPatch = Partial<Omit<TextOverlay, 'id' | 'style' | 'anim'>> & { style?: Partial<TextStyle> };
+
+/** A checked, clamped style; throws `EditError` when it can't be used. */
+export function checkedStyle(s: TextStyle): TextStyle {
+  const problem = textStyleProblem(s);
+  if (problem) throw new EditError(problem);
+  return clampTextStyle(s);
+}
 
 export function validateTiming(start: unknown, end: unknown): void {
   if (!isTick(start) || !isTick(end)) throw new EditError('Times must be whole frames.');
@@ -1591,19 +1601,15 @@ export function validateTiming(start: unknown, end: unknown): void {
 export function updateText(doc: ProjectDoc, id: string, patch: TextPatch): ProjectDoc {
   const t = doc.textOverlays.find((x) => x.id === id);
   if (!t) throw new EditError('That text no longer exists.');
-  const n: TextOverlay = { ...t, ...patch };
+  const { style, ...rest } = patch;
+  const n: TextOverlay = { ...t, ...rest, style: style ? checkedStyle({ ...t.style, ...style }) : t.style };
   if (typeof n.text !== 'string' || !n.text.trim()) throw new EditError('Text cannot be empty.');
   if (n.text.length > MAX_TEXT_LENGTH) throw new EditError(`Text can be at most ${MAX_TEXT_LENGTH} characters.`);
   validateTiming(n.startTicks, n.endTicks);
-  if (!finite(n.x) || !finite(n.y) || !finite(n.fontSize)) throw new EditError('Position and size must be numbers.');
+  if (!finite(n.x) || !finite(n.y)) throw new EditError('Position must be numbers.');
   n.x = clamp(n.x, -0.5, 1.5);
   n.y = clamp(n.y, -0.5, 1.5);
-  n.fontSize = clamp(Math.round(n.fontSize), 8, 400);
-  if (!HEX.test(n.color)) throw new EditError('Colour must look like #RRGGBB.');
-  if (n.boxColor !== null && !HEX.test(n.boxColor)) throw new EditError('Box colour must look like #RRGGBB.');
-  if (!finite(n.boxOpacity)) throw new EditError('Box opacity must be a number.');
-  n.boxOpacity = clamp(n.boxOpacity, 0, 1);
-  if (!['left', 'center', 'right'].includes(n.align)) throw new EditError('Unknown alignment.');
+  n.anim = fitTextAnims(n.anim, n.endTicks - n.startTicks);
   return finalize({ ...doc, textOverlays: doc.textOverlays.map((x) => (x.id === id ? n : x)) });
 }
 
@@ -1615,8 +1621,11 @@ export function deleteText(doc: ProjectDoc, id: string): ProjectDoc {
 
 export const MAX_CAPTIONS = 5000;
 
-export function importCaptions(doc: ProjectDoc, cues: Array<Omit<CaptionCue, 'id'>>, mode: 'replace' | 'append'): ProjectDoc {
-  const fresh = cues.map((c) => ({ ...c, id: newId('cue') }));
+export type NewCue = Omit<CaptionCue, 'id' | 'words' | 'style'> & Partial<Pick<CaptionCue, 'words' | 'style'>>;
+
+export function importCaptions(doc: ProjectDoc, cues: NewCue[], mode: 'replace' | 'append'): ProjectDoc {
+  // Fields in the project file's order, so a saved and reopened project reads back identically.
+  const fresh: CaptionCue[] = cues.map((c) => ({ id: newId('cue'), startTicks: c.startTicks, endTicks: c.endTicks, text: c.text, words: c.words ?? null, style: c.style ?? null }));
   for (const c of fresh) validateTiming(c.startTicks, c.endTicks);
   const all = mode === 'replace' ? fresh : [...doc.captions, ...fresh];
   if (all.length > MAX_CAPTIONS) throw new EditError(`A project can have at most ${MAX_CAPTIONS} captions.`);
@@ -1625,7 +1634,7 @@ export function importCaptions(doc: ProjectDoc, cues: Array<Omit<CaptionCue, 'id
 }
 
 export function addCue(doc: ProjectDoc, startTicks: Ticks): { doc: ProjectDoc; id: string } {
-  const cue: CaptionCue = { id: newId('cue'), startTicks, endTicks: startTicks + 2 * doc.project.fps, text: 'New caption' };
+  const cue: CaptionCue = { id: newId('cue'), startTicks, endTicks: startTicks + 2 * doc.project.fps, text: 'New caption', words: null, style: null };
   const captions = [...doc.captions, cue].sort((a, b) => a.startTicks - b.startTicks);
   if (captions.length > MAX_CAPTIONS) throw new EditError(`A project can have at most ${MAX_CAPTIONS} captions.`);
   return { doc: finalize({ ...doc, captions }), id: cue.id };
@@ -1638,6 +1647,17 @@ export function updateCue(doc: ProjectDoc, id: string, patch: Partial<Omit<Capti
   validateTiming(n.startTicks, n.endTicks);
   if (typeof n.text !== 'string' || !n.text.trim()) throw new EditError('Caption text cannot be empty.');
   if (n.text.length > MAX_TEXT_LENGTH) throw new EditError(`Captions can be at most ${MAX_TEXT_LENGTH} characters.`);
+  // Word timings follow the caption: trimming its start shifts them, new wording re-times them.
+  if (n.words && !('words' in patch)) {
+    const shift = n.startTicks - c.startTicks;
+    const dur = n.endTicks - n.startTicks;
+    const moved = shift === n.endTicks - c.endTicks ? n.words : n.words.map((w) => ({ ...w, start: w.start - shift, end: w.end - shift }));
+    const clamped = moved.map((w) => {
+      const start = clamp(w.start, 0, dur - 1);
+      return { ...w, start, end: clamp(w.end, start + 1, dur) };
+    });
+    n.words = n.text !== c.text ? retimeWords(clamped, n.text, dur) : clamped;
+  }
   const captions = doc.captions.map((x) => (x.id === id ? n : x)).sort((a, b) => a.startTicks - b.startTicks);
   return finalize({ ...doc, captions });
 }
@@ -1647,15 +1667,81 @@ export function deleteCues(doc: ProjectDoc, ids: readonly string[]): ProjectDoc 
   return finalize({ ...doc, captions: doc.captions.filter((x) => !set.has(x.id)) });
 }
 
-export function setCaptionStyle(doc: ProjectDoc, patch: Partial<CaptionStyle>): ProjectDoc {
-  const s = { ...doc.captionStyle, ...patch };
-  if (!finite(s.fontSize) || !finite(s.boxOpacity) || !finite(s.bottomMargin)) throw new EditError('Caption style values must be numbers.');
-  s.fontSize = clamp(Math.round(s.fontSize), 8, 300);
-  s.boxOpacity = clamp(s.boxOpacity, 0, 1);
+/** Caption style changes; `style` merges into the shared look. */
+export type CaptionStylePatch = Partial<Omit<CaptionStyle, 'style' | 'anim'>> & { style?: Partial<TextStyle> };
+
+/**
+ * Change the look all captions share. Style fields changed here also replace those fields in
+ * every caption's own changes (CapCut's "apply to all captions").
+ */
+export function setCaptionStyle(doc: ProjectDoc, patch: CaptionStylePatch): ProjectDoc {
+  const { style, ...rest } = patch;
+  const s: CaptionStyle = { ...doc.captionStyle, ...rest, style: style ? checkedStyle({ ...doc.captionStyle.style, ...style }) : doc.captionStyle.style };
+  if (!finite(s.bottomMargin)) throw new EditError('Caption style values must be numbers.');
   s.bottomMargin = clamp(s.bottomMargin, 0, 0.9);
-  if (!HEX.test(s.color)) throw new EditError('Colour must look like #RRGGBB.');
-  if (s.boxColor !== null && !HEX.test(s.boxColor)) throw new EditError('Box colour must look like #RRGGBB.');
-  return finalize({ ...doc, captionStyle: s });
+  if (s.highlight && (!HEX.test(s.highlight.color) || !['color', 'box'].includes(s.highlight.mode))) throw new EditError('Highlight needs a #RRGGBB colour.');
+  let captions = doc.captions;
+  if (style) {
+    const keys = Object.keys(style) as Array<keyof TextStyle>;
+    captions = captions.map((c) => {
+      if (!c.style || !keys.some((k) => k in c.style!)) return c;
+      const own = { ...c.style };
+      for (const k of keys) delete own[k];
+      return { ...c, style: Object.keys(own).length ? own : null };
+    });
+  }
+  return finalize({ ...doc, captionStyle: s, captions });
+}
+
+/** Change one caption's own look (on top of the shared caption style); `null` clears it. */
+export function setCueStyle(doc: ProjectDoc, id: string, patch: Partial<TextStyle> | null): ProjectDoc {
+  const c = doc.captions.find((x) => x.id === id);
+  if (!c) throw new EditError('That caption no longer exists.');
+  let own: Partial<TextStyle> | null = null;
+  if (patch) {
+    const merged = checkedStyle({ ...doc.captionStyle.style, ...c.style, ...patch });
+    const keys = new Set([...Object.keys(c.style ?? {}), ...Object.keys(patch)]) as Set<keyof TextStyle>;
+    own = Object.fromEntries([...keys].map((k) => [k, merged[k]])) as Partial<TextStyle>;
+  }
+  return finalize({ ...doc, captions: doc.captions.map((x) => (x.id === id ? { ...x, style: own } : x)) });
+}
+
+// ───────────────────────────── text animations ─────────────────────────────
+
+/** In/Out shortened (in proportion) so they fit together in `dur` frames. */
+function fitTextAnims(a: TextAnimations, dur: Ticks): TextAnimations {
+  const inLen = a.in?.durationTicks ?? 0;
+  const outLen = a.out?.durationTicks ?? 0;
+  if (inLen + outLen <= dur) return a;
+  const k = dur / (inLen + outLen);
+  return {
+    ...a,
+    in: a.in ? { ...a.in, durationTicks: Math.max(1, Math.floor(inLen * k)) } : null,
+    out: a.out ? { ...a.out, durationTicks: Math.max(1, Math.floor(outLen * k)) } : null,
+  };
+}
+
+/**
+ * Set or clear an In / Out / Loop animation (`durationTicks` defaults to the preset's length; a
+ * new preset keeps the current length). For text, `target` is its id; for captions it is
+ * 'captions' (one set of animations for every caption, like CapCut's).
+ */
+export function setTextAnimation(doc: ProjectDoc, target: string, slot: TextAnimSlot, a: { kind: string; durationTicks?: Ticks } | null): ProjectDoc {
+  const cur = target === 'captions' ? doc.captionStyle.anim : doc.textOverlays.find((t) => t.id === target)?.anim;
+  if (!cur) throw new EditError('That text no longer exists.');
+  let next: TextAnimations;
+  if (a === null) next = { ...cur, [slot]: null };
+  else {
+    const p = textAnimPreset(a.kind);
+    if (!p || p.slot !== slot) throw new EditError('Unknown text animation.');
+    const fps = doc.project.fps;
+    const len = a.durationTicks ?? cur[slot]?.durationTicks ?? Math.round(p.defaultSec * fps);
+    if (!isTick(len) || len < 1) throw new EditError('Animation length must be whole frames.');
+    next = { ...cur, [slot]: { kind: p.id, durationTicks: Math.min(len, 60 * fps) } };
+  }
+  if (target === 'captions') return finalize({ ...doc, captionStyle: { ...doc.captionStyle, anim: next } });
+  const t = doc.textOverlays.find((x) => x.id === target)!;
+  return finalize({ ...doc, textOverlays: doc.textOverlays.map((x) => (x.id === target ? { ...x, anim: fitTextAnims(next, t.endTicks - t.startTicks) } : x)) });
 }
 
 // ─────────────── generic move/trim for text overlays and captions ───────────────

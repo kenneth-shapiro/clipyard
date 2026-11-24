@@ -108,7 +108,7 @@ fn base_plan(out: &Path, pulse: &str, harbor: &str, music: &str, overlay_png: &P
         video: vec![a, b],
         audio: vec![pulse_audio, music_audio],
         adjust: vec![],
-        overlays: vec![Overlay { id: "title".into(), start_ticks: 10, end_ticks: 100, x: 160, y: 200, w: 400, h: 120, png_base64: None, png_path: Some(overlay_png.to_string_lossy().to_string()) }],
+        overlays: vec![Overlay { id: "title".into(), start_ticks: 10, end_ticks: 100, x: 160, y: 200, w: 400, h: 120, png_base64: None, png_path: Some(overlay_png.to_string_lossy().to_string()), sprite: None, motion: None }],
         output: output(out),
     }
 }
@@ -305,6 +305,40 @@ fn end_to_end_acceptance() {
     // ── Video with sound gets a waveform too (shown when its sound is detached).
     let pulse_info = media::import(&tools, Path::new(pulse), &cache).expect("probe pulse");
     assert!(pulse_info.has_audio && pulse_info.wave_path.as_deref().map(|p| Path::new(p).is_file()).unwrap_or(false), "waveform for video sound");
+
+    // ── A quiet recording (a −30 dB tone, like game footage with a soft voice) still gets a waveform
+    // you can see: bars rising from the bottom, the loudest moment reaching the top. The thin
+    // picture older versions drew is replaced.
+    let quiet = make(
+        "quiet-tone.mkv",
+        // FFmpeg's tone is −18 dB to begin with; another −12 dB makes it −30 dB.
+        &[&["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2,volume=-12dB"][..], &x264[..], &["-c:a", "aac"][..]].concat(),
+    );
+    let quiet_info = media::import(&tools, &quiet, &cache).expect("import the quiet recording");
+    let wave = PathBuf::from(quiet_info.wave_path.clone().expect("waveform for the quiet recording"));
+    assert!(media::is_current_wave(&wave));
+    let legacy_wave = wave.with_file_name(wave.file_name().unwrap().to_string_lossy().replace("_wave_v2.png", "_wave.png"));
+    std::fs::write(&legacy_wave, b"old thin waveform").unwrap();
+    std::fs::remove_file(&wave).unwrap();
+    let redrawn = media::ensure_thumbnails(&tools, &quiet, "video", true, quiet_info.duration_sec, &quiet_info.hash, &cache);
+    assert_eq!(redrawn.wave_path.as_deref().map(PathBuf::from), Some(wave.clone()), "the waveform is redrawn");
+    assert!(!legacy_wave.exists(), "the old waveform is removed");
+    let alpha = ffmpeg::command(&tools.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&wave)
+        .args(["-vf", "alphaextract", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .output()
+        .unwrap()
+        .stdout;
+    let (ww, wh) = (1200usize, 72usize);
+    assert_eq!(alpha.len(), ww * wh, "a 1200×72 picture");
+    // Height of each column's bar, measured from the bottom.
+    let heights: Vec<usize> = (0..ww).map(|x| (0..wh).find(|&y| alpha[y * ww + x] > 128).map(|y| wh - y).unwrap_or(0)).collect();
+    let bottom_filled = (0..ww).filter(|&x| alpha[(wh - 1) * ww + x] > 128).count();
+    assert!(bottom_filled > ww * 9 / 10, "bars rise from the bottom edge ({bottom_filled} of {ww} columns)");
+    assert!(heights.iter().max().copied().unwrap_or(0) >= wh * 9 / 10, "the loudest moment reaches the top: {:?}", heights.iter().max());
+    let tall = heights.iter().filter(|&&h| h >= wh / 2).count();
+    assert!(tall > ww * 8 / 10, "a steady quiet tone shows as tall bars, not a sliver ({tall} of {ww} columns at half height)");
 
     // ── Speed 2× (pitch kept), freeze frame, rotation, mirror, opacity, picture fades, +9.5 dB.
     // The pulse flashes and beeps every second; at 2× they land every 0.5 s and must stay in sync.

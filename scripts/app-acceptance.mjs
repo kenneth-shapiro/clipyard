@@ -133,7 +133,7 @@ async function main() {
       A.apply('trim', d => c.ops.trimClipEnd(d, clipB, 90 + 90));
       A.apply('fill', d => c.ops.fitClip(d, clipA, 'fill'));
       A.apply('fill', d => c.ops.fitClip(d, clipB, 'fill'));
-      A.apply('text', d => { const r = c.ops.addText(d, 10, 'Two clips, one story'); return c.ops.updateText(r.doc, r.id, { endTicks: 100, boxColor: '#111216', boxOpacity: 0.7 }); });
+      A.apply('text', d => { const r = c.ops.addText(d, 10, 'Two clips, one story'); return c.ops.updateText(r.doc, r.id, { endTicks: 100, style: { shadow: null, background: { color: '#111216', opacity: 0.7, roundness: 0.22, padding: 40 } } }); });
       A.addAssetToTimeline(musicId);
       const clipM = D().clips.find(x => x.assetId === musicId).id;
       A.apply('End with video', d => c.ops.endWithVideo(d, clipM));

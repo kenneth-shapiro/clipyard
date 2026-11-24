@@ -6,6 +6,7 @@ use clipyard_core::media::{self, MediaInfo};
 use clipyard_core::plan::RenderPlan;
 use clipyard_core::render::{self, RenderOutcome};
 use clipyard_core::samples::{self, SampleSet};
+use clipyard_core::speech::{self, SpeechStatus, TranscribeOptions, Transcript};
 use clipyard_core::{project_io, CoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -334,10 +335,12 @@ pub fn check_paths(app: AppHandle, items: Vec<PathCheck>) -> Vec<PathCheckResult
             if let Some(p) = it.proxy_path.as_deref().filter(|_| proxy_ok) {
                 allow(&app, Path::new(p));
             }
+            // Waveforms drawn by older versions (thin and hard to see) are redrawn too.
+            let wave_ok = |p: &Option<String>| is_file(p) && p.as_deref().is_some_and(|p| media::is_current_wave(Path::new(p)));
             let thumbs_ok = match it.kind.as_deref() {
-                Some("audio") => is_file(&it.strip_path),
-                // A video with sound also needs its waveform (used when the sound is detached).
-                Some("video") => is_file(&it.thumb_path) && is_file(&it.strip_path) && (!it.has_audio || is_file(&it.wave_path)),
+                Some("audio") => wave_ok(&it.strip_path),
+                // A video with sound also needs its waveform (shown under the clip, and when the sound is detached).
+                Some("video") => is_file(&it.thumb_path) && is_file(&it.strip_path) && (!it.has_audio || wave_ok(&it.wave_path)),
                 Some("image") => is_file(&it.thumb_path) && is_file(&it.strip_path),
                 _ => true,
             };
@@ -510,6 +513,108 @@ pub async fn start_render(app: AppHandle, job_id: String, plan: RenderPlan) -> R
         })?;
         app2.state::<AppState>().outputs.lock().unwrap().insert(PathBuf::from(&outcome.output_path));
         Ok(outcome)
+    })
+    .await
+    .map_err(|e| CoreError::Io(e.to_string()))?;
+    finish_job(&app, &job_id);
+    res
+}
+
+/// Where the speech engine and models live: the local (not roaming) app data folder, since the
+/// models are large.
+fn speech_dir(app: &AppHandle) -> Result<PathBuf, CoreError> {
+    Ok(dir_or_err(app.path().app_local_data_dir(), "app data")?.join("speech"))
+}
+
+/// Job ids name working folders, so only plain ids are accepted.
+fn check_job_id(id: &str) -> Result<(), CoreError> {
+    if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        Ok(())
+    } else {
+        Err(CoreError::Invalid("Bad job id.".into()))
+    }
+}
+
+/// Whether the speech engine and each speech model are downloaded.
+#[tauri::command]
+pub fn speech_status(app: AppHandle) -> Result<SpeechStatus, CoreError> {
+    Ok(speech::status(&speech_dir(&app)?))
+}
+
+/// Download the speech engine (when missing) and a speech model, checking each against its pin.
+/// Progress (0–1 over both downloads) is reported on `speech-progress`.
+#[tauri::command]
+pub async fn install_speech(app: AppHandle, job_id: String, model: String) -> Result<SpeechStatus, CoreError> {
+    let m = speech::model(&model)?;
+    let cancel = register_job(&app, &job_id);
+    let app2 = app.clone();
+    let id2 = job_id.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let dir = speech_dir(&app2)?;
+        let before = speech::status(&dir);
+        let engine_bytes = if before.engine_installed { 0 } else { speech::ENGINE.size };
+        let model_bytes = if before.models.iter().any(|s| s.id == m.id && s.installed) { 0 } else { m.download.size };
+        let share = engine_bytes as f64 / (engine_bytes + model_bytes).max(1) as f64;
+        let mut last = Instant::now();
+        let mut emit = |p: f64| {
+            if last.elapsed().as_millis() >= 200 || p >= 1.0 {
+                last = Instant::now();
+                let _ = app2.emit("speech-progress", json!({ "jobId": id2, "progress": p }));
+            }
+        };
+        speech::install_engine(&dir, &cancel, |p| emit(p * share))?;
+        speech::install_model(&dir, m.id, &cancel, |p| emit(share + p * (1.0 - share)))?;
+        Ok(speech::status(&dir))
+    })
+    .await
+    .map_err(|e| CoreError::Io(e.to_string()))?;
+    finish_job(&app, &job_id);
+    res
+}
+
+/// Delete a downloaded speech model.
+#[tauri::command]
+pub fn remove_speech_model(app: AppHandle, model: String) -> Result<SpeechStatus, CoreError> {
+    let dir = speech_dir(&app)?;
+    speech::remove_model(&dir, &model)?;
+    Ok(speech::status(&dir))
+}
+
+/// Auto captions: mix the timeline's sound (an audio-only WAV plan, built like an export), then
+/// recognise the speech in it. Times in the result are from the start of the plan's range.
+/// Progress (0–1) is reported on `speech-progress`.
+#[tauri::command]
+pub async fn start_transcription(app: AppHandle, job_id: String, plan: RenderPlan, options: TranscribeOptions) -> Result<Transcript, CoreError> {
+    check_job_id(&job_id)?;
+    if plan.output.format != "wav" {
+        return Err(CoreError::Invalid("Auto captions need the timeline's sound as WAV.".into()));
+    }
+    if !speech::valid_language(&options.language) {
+        return Err(CoreError::Invalid("Unknown language.".into()));
+    }
+    speech::model(&options.model)?;
+    let cancel = register_job(&app, &job_id);
+    let app2 = app.clone();
+    let id2 = job_id.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let t = tools(&app2)?;
+        let dir = speech_dir(&app2)?;
+        let work = cache_dir(&app2)?.join("jobs").join(format!("speech-{id2}"));
+        std::fs::create_dir_all(&work).map_err(|e| CoreError::from_io(&e, "create a working folder"))?;
+        let mut plan = plan;
+        let wav = work.join("timeline.wav");
+        plan.output.path = wav.to_string_lossy().to_string();
+        let mut last = Instant::now();
+        let mut emit = |p: f64| {
+            if last.elapsed().as_millis() >= 200 || p >= 1.0 {
+                last = Instant::now();
+                let _ = app2.emit("speech-progress", json!({ "jobId": id2, "progress": p }));
+            }
+        };
+        let result = render::render(&t, &plan, &work.join("render"), &cancel, |p| emit(p * 0.08))
+            .and_then(|_| speech::transcribe(&t, &dir, &wav, &work, &options, &cancel, |p| emit(0.08 + p * 0.92)));
+        let _ = std::fs::remove_dir_all(&work);
+        result
     })
     .await
     .map_err(|e| CoreError::Io(e.to_string()))?;

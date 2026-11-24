@@ -80,6 +80,32 @@ export interface PlanOverlay {
   pngBase64?: string;
   /** Alternative to `pngBase64` for headless/CLI renders. */
   pngPath?: string;
+  /** The PNG is a sheet of states (word highlight, typewriter), switched at exact frames. */
+  sprite?: PlanSprite | null;
+  /** In / Out / Loop movement. */
+  motion?: PlanOverlayMotion | null;
+}
+
+/** A sheet of equally sized cells, left to right then top to bottom. */
+export interface PlanSprite {
+  cols: number;
+  cellW: number;
+  cellH: number;
+  /** `[frame, cell]`: from that frame of the overlay (0 first) the cell is shown. */
+  runs: Array<[number, number]>;
+}
+
+/** Text movement: keyframes (frames from `originTicks`) of offsets in pixels, scale, degrees, opacity. */
+export interface PlanOverlayMotion {
+  x: Keyframe[] | null;
+  y: Keyframe[] | null;
+  scale: Keyframe[] | null;
+  rotation: Keyframe[] | null;
+  opacity: Keyframe[] | null;
+  /** The cells are drawn at this scale (the largest the animation reaches). */
+  sMax: number;
+  /** Timeline frame the keyframe times count from (the text's start). */
+  originTicks: number;
 }
 
 /** An adjustment layer's colour steps over a time range (applied to the finished video picture). */
@@ -133,6 +159,11 @@ export interface RasterizedOverlay {
   box: Rect;
   pngBase64?: string;
   pngPath?: string;
+  sprite?: PlanSprite | null;
+  /** Long changing text drawn as several sheets, each for its own stretch of frames (from the text's start). */
+  pieces?: Array<{ fromTicks: number; toTicks: number; pngBase64: string; sprite: PlanSprite }>;
+  /** Ready-made plan overlays to use instead (captions sharing a sheet: the group's first caption carries it, the others none). */
+  planOverlays?: PlanOverlay[];
 }
 
 const X264: Record<QualityPreset, { crf: number; preset: RenderOutput['preset']; audioBitrateK: number }> = {
@@ -206,18 +237,21 @@ export function buildRenderPlan(
     if (!inRange(o)) continue;
     const r = rasterized.get(o.id);
     if (!r) throw new Error(`Overlay ${o.id} was not rasterised.`);
+    if (r.planOverlays) {
+      for (const po of r.planOverlays) if (inRange(po)) overlays.push(po);
+      continue;
+    }
     if (r.box.w < 1 || r.box.h < 1) continue;
-    overlays.push({
-      id: o.id,
-      startTicks: o.startTicks,
-      endTicks: o.endTicks,
-      x: r.box.x,
-      y: r.box.y,
-      w: r.box.w,
-      h: r.box.h,
-      pngBase64: r.pngBase64,
-      pngPath: r.pngPath,
-    });
+    const motion: PlanOverlayMotion | null = o.motion ? { ...o.motion, originTicks: o.startTicks } : null;
+    const base = { x: r.box.x, y: r.box.y, w: r.box.w, h: r.box.h, motion };
+    if (r.pieces?.length) {
+      r.pieces.forEach((pc, i) => {
+        const piece = { startTicks: o.startTicks + pc.fromTicks, endTicks: o.startTicks + pc.toTicks };
+        if (inRange(piece)) overlays.push({ id: `${o.id}.${i}`, ...piece, ...base, pngBase64: pc.pngBase64, sprite: pc.sprite });
+      });
+      continue;
+    }
+    overlays.push({ id: o.id, startTicks: o.startTicks, endTicks: o.endTicks, ...base, pngBase64: r.pngBase64, pngPath: r.pngPath, sprite: r.sprite ?? null });
   }
   return {
     version: RENDER_PLAN_VERSION,

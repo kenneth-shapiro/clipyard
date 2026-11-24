@@ -20,7 +20,7 @@ import {
 } from '../model/composition';
 import { EffectsRenderer, type LutTable } from './effectsGL';
 import { drawMask, maskKey } from './maskRaster';
-import { drawText, layoutText, type TextLayout } from './textRaster';
+import { drawOverlay, layoutText, type TextLayout } from './textRaster';
 
 export interface PreviewSource {
   /** URL the webview can load (proxy if ready, else original) or null when offline. */
@@ -696,7 +696,7 @@ export class PreviewEngine {
         cached = { key, layout: layoutText(o.spec) };
         this.layouts.set(o.id, cached);
       }
-      drawText(ctx, o.spec, cached.layout);
+      drawOverlay(ctx, o, cached.layout, f - o.startTicks);
     }
   }
 

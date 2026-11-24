@@ -86,14 +86,17 @@ function srtTime(ticks: Ticks, fps: number): string {
 }
 
 /** The cues inside a timeline range (end exclusive), cut to it and timed from its start. */
-export function cuesInRange(cues: CaptionCue[], range: { startTicks: number; endTicks: number } | null): CaptionCue[] {
+/** What a caption needs for SubRip: its timing and wording. */
+type SrtCue = Pick<CaptionCue, 'startTicks' | 'endTicks' | 'text'>;
+
+export function cuesInRange<C extends SrtCue>(cues: C[], range: { startTicks: number; endTicks: number } | null): C[] {
   if (!range) return cues;
   return cues
     .filter((c) => c.endTicks > range.startTicks && c.startTicks < range.endTicks)
     .map((c) => ({ ...c, startTicks: Math.max(c.startTicks, range.startTicks) - range.startTicks, endTicks: Math.min(c.endTicks, range.endTicks) - range.startTicks }));
 }
 
-export function writeSrt(cues: CaptionCue[], fps: number): string {
+export function writeSrt(cues: SrtCue[], fps: number): string {
   return (
     [...cues]
       .sort((a, b) => a.startTicks - b.startTicks)
@@ -102,4 +105,4 @@ export function writeSrt(cues: CaptionCue[], fps: number): string {
   );
 }
 
-export const describeCue = (c: CaptionCue, fps: number) => `${formatTimecode(c.startTicks, fps)} → ${formatTimecode(c.endTicks, fps)}`;
+export const describeCue = (c: SrtCue, fps: number) => `${formatTimecode(c.startTicks, fps)} → ${formatTimecode(c.endTicks, fps)}`;

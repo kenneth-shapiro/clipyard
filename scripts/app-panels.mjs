@@ -407,6 +407,25 @@ async function main() {
       vl.band && vl.wave && vl.audioBand && vl.vol === 1 && volSnap.vol === 1 && volSnap.tip === '0.0 dB' && mid.vol > 1.2 && /^\+\d+\.\d dB$/.test(mid.tip ?? '') && mid.sel?.kind === 'clip' && mid.sel?.id === ids.h && up.tipGone && up.after === mid.vol && up.undone === 1 && silent === 0,
       { ...vl, volSnap, mid, up, silent },
     );
+    // Waveforms: the current (CapCut-style) pictures, under video clips and across sound clips; a
+    // sound clip's waveform is lined up with its trim (not stretched over the clip body), and the
+    // waves shrink when the clip is turned down.
+    const wv = await app.evaluate(`${C}
+      const w = () => q('[data-clip="${ids.h}"] .vol-wave');
+      const at0db = +w().dataset.waveScale; const url = getComputedStyle(w()).backgroundImage;
+      A.apply('vol', d => c.ops.updateClip(d, '${ids.h}', { volume: 0.5 })); await wait(150);
+      const half = +w().dataset.waveScale; A.undo(); await wait(150);
+      const mu = q('[data-clip="${ids.mu}"]'); const muWave = mu.querySelector('.vol-wave');
+      return {
+        at0db, half, current: url.includes('_wave_v2.png'),
+        muWave: !!muWave && getComputedStyle(muWave).backgroundImage.includes('_wave_v2.png'),
+        muBody: getComputedStyle(mu.querySelector('.clip-body')).backgroundImage, muPos: muWave?.style.backgroundPosition ?? null,
+      };`);
+    log(
+      'Waveforms: current pictures under video clips and across sound clips (lined up with the trim), shrinking when the clip is turned down',
+      wv.current && Math.abs(wv.at0db - 0.75) < 0.01 && Math.abs(wv.half - 0.375) < 0.01 && wv.muWave && wv.muBody === 'none' && /px 0px$/.test(wv.muPos ?? ''),
+      wv,
+    );
     await app.evaluate(`${C} A.seek(clip('${ids.h}').startTicks + 30); A.select({ kind: 'clip', id: '${ids.h}' }); await wait(300); return true;`);
     await app.shot('panels-volume-line');
     // Keyframed volume: the line follows the curve, and dragging sets the keyframe at the playhead.

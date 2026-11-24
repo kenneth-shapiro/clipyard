@@ -293,6 +293,70 @@ export interface ClipAnimations {
 
 export type TextAlign = 'left' | 'center' | 'right';
 
+/** CapCut's "Case" buttons: as typed, ALL CAPS, all lowercase, Title Case. */
+export type TextCase = 'none' | 'upper' | 'lower' | 'title';
+
+/** Outline around the letters. `width` is a percentage of the font size. */
+export interface TextStroke {
+  color: string;
+  width: number;
+}
+
+/** Drop shadow. `blur` and `distance` are percentages of the font size; `angle` is in degrees (0 = right, 90 = down). */
+export interface TextShadow {
+  color: string;
+  opacity: number;
+  blur: number;
+  distance: number;
+  angle: number;
+}
+
+/** Box behind the text. `roundness` 0–1 (1 = pill); `padding` is a percentage of the font size. */
+export interface TextBackground {
+  color: string;
+  opacity: number;
+  roundness: number;
+  padding: number;
+}
+
+/** How text looks (CapCut's Text › Basic). Shared by text and captions. */
+export interface TextStyle {
+  /** Font family; '' = Clipyard's default (Segoe UI). */
+  font: string;
+  /** Font size in project pixels. */
+  fontSize: number;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  textCase: TextCase;
+  color: string;
+  opacity: number;
+  /** Extra space between letters, a percentage of the font size. */
+  letterSpacing: number;
+  /** Extra space between lines, a percentage of the font size. */
+  lineSpacing: number;
+  align: TextAlign;
+  stroke: TextStroke | null;
+  shadow: TextShadow | null;
+  background: TextBackground | null;
+}
+
+export type TextAnimSlot = 'in' | 'out' | 'loop';
+
+export interface TextAnim {
+  /** Preset id (see `textAnimations.ts`). */
+  kind: string;
+  /** Length of an in/out animation, or one cycle of a loop. */
+  durationTicks: Ticks;
+}
+
+/** CapCut's Text › Animation: In, Out and Loop (a loop plays between them). */
+export interface TextAnimations {
+  in: TextAnim | null;
+  out: TextAnim | null;
+  loop: TextAnim | null;
+}
+
 export interface TextOverlay {
   id: string;
   text: string;
@@ -301,14 +365,15 @@ export interface TextOverlay {
   /** Centre position as a fraction of canvas size. */
   x: number;
   y: number;
-  /** Font size in project pixels. */
-  fontSize: number;
-  color: string;
-  bold: boolean;
-  align: TextAlign;
-  /** Optional backing box colour (`#rrggbb`) and opacity. */
-  boxColor: string | null;
-  boxOpacity: number;
+  style: TextStyle;
+  anim: TextAnimations;
+}
+
+/** A spoken word in an auto caption, timed in frames from the caption's start. */
+export interface CaptionWord {
+  start: Ticks;
+  end: Ticks;
+  text: string;
 }
 
 export interface CaptionCue {
@@ -316,17 +381,27 @@ export interface CaptionCue {
   startTicks: Ticks;
   endTicks: Ticks;
   text: string;
+  /** Word timings from auto captions (drive the word highlight); null for typed or imported captions. */
+  words: CaptionWord[] | null;
+  /** This caption's own style changes on top of the shared caption style, or null. */
+  style: Partial<TextStyle> | null;
+}
+
+/** The spoken word lights up: in another colour, or on a box. */
+export interface CaptionHighlight {
+  mode: 'color' | 'box';
+  color: string;
 }
 
 export interface CaptionStyle {
   /** Burn captions into the preview and export. */
   enabled: boolean;
-  fontSize: number;
-  color: string;
-  boxColor: string | null;
-  boxOpacity: number;
-  /** Distance of the caption baseline block from the bottom, as a fraction of canvas height. */
+  /** The look every caption shares (a caption may change parts of it for itself). */
+  style: TextStyle;
+  /** Distance of the caption block's bottom from the bottom, as a fraction of canvas height. */
   bottomMargin: number;
+  highlight: CaptionHighlight | null;
+  anim: TextAnimations;
 }
 
 /** Everything that is saved in a project file and covered by undo/redo. */

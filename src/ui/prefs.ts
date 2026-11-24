@@ -1,5 +1,5 @@
 /** Per-user UI conveniences kept in localStorage (never project data). */
-import type { ClipFilter, ClipLut, ColorAdjust } from '../model/types';
+import type { ClipFilter, ClipLut, ColorAdjust, TextStyle } from '../model/types';
 
 export const SINGLE_KEY_PREF = 'clipyard.singleKeyShortcuts';
 const LOOKS_PREF = 'clipyard.lookPresets';
@@ -80,5 +80,31 @@ export function setSingleKeyShortcuts(on: boolean): void {
     localStorage.setItem(SINGLE_KEY_PREF, on ? 'on' : 'off');
   } catch {
     /* storage unavailable: setting lasts for this session only */
+  }
+}
+
+const TEXT_PRESETS_PREF = 'clipyard.textPresets';
+
+/** Text looks the user saved ("Save as preset" in the Text tab): colours and effects, not the font or size. */
+export interface SavedTextLook {
+  id: string;
+  name: string;
+  look: Pick<TextStyle, 'color' | 'stroke' | 'shadow' | 'background'>;
+}
+
+export function loadTextPresets(): SavedTextLook[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(TEXT_PRESETS_PREF) ?? '[]');
+    return Array.isArray(v) ? v.filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string' && p.look && typeof p.look.color === 'string').slice(0, 60) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveTextPresets(list: SavedTextLook[]): void {
+  try {
+    localStorage.setItem(TEXT_PRESETS_PREF, JSON.stringify(list.slice(0, 60)));
+  } catch {
+    /* storage unavailable: presets last for this session only */
   }
 }

@@ -10,6 +10,9 @@
  *   4 — transitions play across the cut instead of overlapping their clips (old overlaps become
  *       cuts at their middle; nothing looks different).
  *   5 — preset clip animations (In / Out / Combo).
+ *   6 — full text style for text and captions (font, italic, underline, case, spacing, outline,
+ *       shadow, background), text animations (In / Out / Loop), caption word timings, word
+ *       highlight and per-caption style changes.
  * To change the format: bump PROJECT_FILE_VERSION and add a step to MIGRATIONS that upgrades
  * the previous version's raw JSON in place.
  */
@@ -36,11 +39,13 @@ import {
   trackClips,
   trackKindFor,
 } from './ops';
+import { NO_TEXT_ANIMATIONS, textAnimPreset } from './textAnimations';
+import { DEFAULT_SHADOW, defaultTextStyle, STYLE_LIMITS } from './textStyle';
 import { durationSecToTicks, SUPPORTED_FPS } from './ticks';
-import type { AnimSlot, KeyframeProp, ProjectDoc } from './types';
+import type { AnimSlot, KeyframeProp, ProjectDoc, TextAnimSlot, TextStyle } from './types';
 
 export const PROJECT_FILE_FORMAT = 'clipyard.project';
-export const PROJECT_FILE_VERSION = 5;
+export const PROJECT_FILE_VERSION = 6;
 export const PROJECT_FILE_EXTENSION = 'clipyard';
 export const MAX_PROJECT_BYTES = 50 * 1024 * 1024;
 
@@ -132,6 +137,35 @@ const MIGRATIONS: Record<number, (raw: RawFile) => RawFile> = {
       doc.clips = doc.clips.map((c: unknown) => (isRecord(c) ? { ...c, anim: NO_ANIMATIONS() } : c));
     }
     return { ...raw, version: 5, doc };
+  },
+  // 5 → 6: text and captions get the full text style (CapCut's Text › Basic) and animations;
+  // captions keep word timings and their own style changes. Old looks convert exactly: the
+  // backing box becomes a background (40 % padding, 0.22 roundness), no box means the soft shadow.
+  5: (raw) => {
+    const doc = isRecord(raw.doc) ? { ...raw.doc } : raw.doc;
+    if (isRecord(doc)) {
+      const legacy = (o: Record<string, unknown>, bold: boolean): TextStyle =>
+        defaultTextStyle(isNum(o.fontSize) ? o.fontSize : 48, {
+          bold,
+          color: typeof o.color === 'string' ? o.color : '#ffffff',
+          align: o.align === 'left' || o.align === 'right' ? o.align : 'center',
+          background: typeof o.boxColor === 'string' ? { color: o.boxColor, opacity: isNum(o.boxOpacity) ? o.boxOpacity : 0.6, roundness: 0.22, padding: 40 } : null,
+          shadow: typeof o.boxColor === 'string' ? null : { ...DEFAULT_SHADOW },
+        });
+      if (Array.isArray(doc.textOverlays)) {
+        doc.textOverlays = doc.textOverlays.map((t: unknown) => {
+          if (!isRecord(t)) return t;
+          const { fontSize: _f, color: _c, bold, align: _a, boxColor: _b, boxOpacity: _o, ...rest } = t;
+          return { ...rest, style: legacy(t, bold !== false), anim: NO_TEXT_ANIMATIONS() };
+        });
+      }
+      if (Array.isArray(doc.captions)) doc.captions = doc.captions.map((c: unknown) => (isRecord(c) ? { ...c, words: null, style: null } : c));
+      if (isRecord(doc.captionStyle)) {
+        const s = doc.captionStyle;
+        doc.captionStyle = { enabled: s.enabled, bottomMargin: s.bottomMargin, style: legacy(s, true), highlight: null, anim: NO_TEXT_ANIMATIONS() };
+      }
+    }
+    return { ...raw, version: 6, doc };
   },
 };
 
@@ -341,6 +375,33 @@ const AdjustmentSchema = z.object({
   lut: LutSchema,
 });
 
+const range = (k: keyof typeof STYLE_LIMITS) => frac(STYLE_LIMITS[k][0], STYLE_LIMITS[k][1]);
+
+const TextStyleFields = {
+  font: z.string().max(64).regex(/^[\p{L}\p{N} ._'&()-]*$/u),
+  fontSize: z.number().int().min(STYLE_LIMITS.fontSize[0]).max(STYLE_LIMITS.fontSize[1]),
+  bold: z.boolean(),
+  italic: z.boolean(),
+  underline: z.boolean(),
+  textCase: z.enum(['none', 'upper', 'lower', 'title']),
+  color: hex,
+  opacity: range('opacity'),
+  letterSpacing: range('letterSpacing'),
+  lineSpacing: range('lineSpacing'),
+  align: z.enum(['left', 'center', 'right']),
+  stroke: z.object({ color: hex, width: range('strokeWidth') }).nullable(),
+  shadow: z.object({ color: hex, opacity: range('opacity'), blur: range('shadowBlur'), distance: range('shadowDistance'), angle: range('shadowAngle') }).nullable(),
+  background: z.object({ color: hex, opacity: range('opacity'), roundness: range('roundness'), padding: range('padding') }).nullable(),
+};
+const TextStyleSchema = z.object(TextStyleFields);
+
+const textAnimSchema = (slot: TextAnimSlot) =>
+  z
+    .object({ kind: z.string().max(40), durationTicks: tick.min(1) })
+    .refine((a) => textAnimPreset(a.kind)?.slot === slot, { message: `unknown ${slot} text animation` })
+    .nullable();
+const TextAnimSchema = z.object({ in: textAnimSchema('in'), out: textAnimSchema('out'), loop: textAnimSchema('loop') });
+
 const TextSchema = z.object({
   id,
   text: z.string().min(1).max(500),
@@ -348,23 +409,28 @@ const TextSchema = z.object({
   endTicks: tick,
   x: frac(-0.5, 1.5),
   y: frac(-0.5, 1.5),
-  fontSize: z.number().int().min(8).max(400),
-  color: hex,
-  bold: z.boolean(),
-  align: z.enum(['left', 'center', 'right']),
-  boxColor: hex.nullable(),
-  boxOpacity: frac(0, 1),
+  style: TextStyleSchema,
+  anim: TextAnimSchema,
 });
 
-const CueSchema = z.object({ id, startTicks: tick, endTicks: tick, text: z.string().min(1).max(500) });
+const CueSchema = z.object({
+  id,
+  startTicks: tick,
+  endTicks: tick,
+  text: z.string().min(1).max(500),
+  words: z
+    .array(z.object({ start: tick, end: tick, text: z.string().min(1).max(200) }))
+    .max(500)
+    .nullable(),
+  style: z.object(TextStyleFields).partial().nullable(),
+});
 
 const CaptionStyleSchema = z.object({
   enabled: z.boolean(),
-  fontSize: z.number().int().min(8).max(300),
-  color: hex,
-  boxColor: hex.nullable(),
-  boxOpacity: frac(0, 1),
+  style: TextStyleSchema,
   bottomMargin: frac(0, 0.9),
+  highlight: z.object({ mode: z.enum(['color', 'box']), color: hex }).nullable(),
+  anim: TextAnimSchema,
 });
 
 const DocSchema = z.object({

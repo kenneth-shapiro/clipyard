@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ask, message, open, save } from '@tauri-apps/plugin-dialog';
+import type { Transcript } from '../model/autoCaptions';
 import type { RenderPlan } from '../model/renderPlan';
 import type { ExportVerification } from '../model/types';
 
@@ -138,6 +139,28 @@ export const AUDIO_EXT = ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus'];
 export const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'bmp'];
 export const MEDIA_EXT = [...VIDEO_EXT, ...AUDIO_EXT, ...IMAGE_EXT];
 
+export interface SpeechModelStatus {
+  id: string;
+  name: string;
+  note: string;
+  sizeBytes: number;
+  installed: boolean;
+}
+
+/** The speech engine and models for auto captions (downloaded once into Clipyard's data folder). */
+export interface SpeechStatus {
+  engineInstalled: boolean;
+  engineSizeBytes: number;
+  models: SpeechModelStatus[];
+  defaultModel: string;
+}
+
+export interface TranscribeOptions {
+  model: string;
+  language: string;
+  hints: string;
+}
+
 export const isDesktop = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 const asList = (r: string | string[] | null): string[] => (r === null ? [] : Array.isArray(r) ? r : [r]);
@@ -188,6 +211,14 @@ export const backend = {
 
   onRenderProgress: (cb: (p: { jobId: string; progress: number }) => void): Promise<UnlistenFn> =>
     listen<{ jobId: string; progress: number }>('render-progress', (e) => cb(e.payload)),
+  speechStatus: () => invoke<SpeechStatus>('speech_status'),
+  /** Download the speech engine (if missing) and a model; progress on `onSpeechProgress`. */
+  installSpeech: (jobId: string, model: string) => invoke<SpeechStatus>('install_speech', { jobId, model }),
+  removeSpeechModel: (model: string) => invoke<SpeechStatus>('remove_speech_model', { model }),
+  /** Mix the plan's sound and recognise the speech in it; progress on `onSpeechProgress`. */
+  startTranscription: (jobId: string, plan: RenderPlan, options: TranscribeOptions) => invoke<Transcript>('start_transcription', { jobId, plan, options }),
+  onSpeechProgress: (cb: (p: { jobId: string; progress: number }) => void): Promise<UnlistenFn> =>
+    listen<{ jobId: string; progress: number }>('speech-progress', (e) => cb(e.payload)),
   onProxyProgress: (cb: (p: { jobId: string; progress: number }) => void): Promise<UnlistenFn> =>
     listen<{ jobId: string; progress: number }>('proxy-progress', (e) => cb(e.payload)),
 

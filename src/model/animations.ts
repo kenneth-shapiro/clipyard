@@ -11,7 +11,7 @@ import { keyframeValue, MAX_KEYFRAMES } from './keyframes';
 import type { AnimSlot, Clip, ClipAnimations, Keyframe, KeyframeEase, KeyframeProp, Keyframes, Ticks } from './types';
 
 /** A curve point: normalised time, value, and the curve of the segment that starts here. */
-type Pt = readonly [u: number, v: number, ease?: KeyframeEase];
+export type Pt = readonly [u: number, v: number, ease?: KeyframeEase];
 
 /** Offsets `dx`/`dy` are canvas fractions (added to the position); `scale`/`opacity` multiply. */
 export interface AnimCurve {
@@ -83,7 +83,7 @@ const IN: ReadonlyArray<Omit<AnimPreset, 'slot'> & { outId: string; outName: str
 ];
 
 /** The same curve played backwards (an Out animation from an In one). */
-function mirror(pts: readonly Pt[]): Pt[] {
+export function mirror(pts: readonly Pt[]): Pt[] {
   const n = pts.length - 1;
   return pts.map((_, j) => [1 - pts[n - j][0], pts[n - j][1], j < n ? pts[n - j - 1][2] : undefined] as Pt);
 }

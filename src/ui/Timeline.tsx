@@ -565,8 +565,9 @@ function ClipItem({
   const w = Math.max(4, dur * pxPerTick);
   const isFreeze = clip.freezeTicks !== null;
   const viewKind = clip.audioOnly ? 'audio' : asset.kind;
-  // Detached sound shows the video's waveform; a freeze frame shows its still.
-  const stripPath = clip.audioOnly ? asset.wavePath : isFreeze ? asset.thumbPath ?? asset.stripPath : asset.stripPath;
+  // A freeze frame shows its still. Sound clips draw their waveform in the volume band instead
+  // (lined up with the trimmed part of the file).
+  const stripPath = viewKind === 'audio' ? null : isFreeze ? asset.thumbPath ?? asset.stripPath : asset.stripPath;
   const strip = stripPath && !offline ? backend.mediaUrl(stripPath) : null;
   const xf = clip.transitionIn?.durationTicks ?? 0;
   // The transition straddles the cut at this clip's left edge: `xfBefore` frames over the previous clip.
@@ -717,7 +718,12 @@ function VolumeLine({ clip, asset, kind, w, pxPerTick, dim, offline }: { clip: C
     .concat(x1)
     .map((x) => `${x.toFixed(1)},${yOf(gainAt(x / pxPerTick))}`)
     .join(' ');
-  const wave = kind === 'video' && asset.wavePath && !offline ? backend.mediaUrl(asset.wavePath) : null;
+  const wavePath = asset.wavePath ?? (asset.kind === 'audio' ? asset.stripPath : null);
+  const wave = wavePath && !offline ? backend.mediaUrl(wavePath) : null;
+  // The waveform follows the volume, like CapCut's: at 0 dB the loudest moment reaches the line's
+  // 0 dB height (three quarters up); turning the clip down shrinks it, up grows it to the top.
+  const loudest = animated ? Math.max(...clip.keyframes.volume.map((k) => k.v)) : clip.volume;
+  const waveScale = Math.max(0, Math.min(1, dbToLine(0) * loudest));
 
   const onDown = (e: RPointerEvent) => {
     if (e.button !== 0) return;
@@ -759,11 +765,12 @@ function VolumeLine({ clip, asset, kind, w, pxPerTick, dim, offline }: { clip: C
           <span
             className="vol-wave"
             aria-hidden="true"
+            data-wave-scale={waveScale.toFixed(2)}
             style={{
               backgroundImage: `url("${wave}")`,
               backgroundSize: `${fullW}px 100%`,
               backgroundPosition: `${(-clip.inTicks / clip.speed) * pxPerTick}px 0`,
-              transform: clip.reversed ? 'scaleX(-1)' : undefined,
+              transform: `${clip.reversed ? 'scaleX(-1) ' : ''}scaleY(${waveScale.toFixed(3)})`,
             }}
           />
         )}

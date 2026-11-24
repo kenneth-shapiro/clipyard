@@ -12,6 +12,7 @@ pub mod plan;
 pub mod project_io;
 pub mod render;
 pub mod samples;
+pub mod speech;
 pub mod testing;
 
 pub use error::{CoreError, CoreResult};

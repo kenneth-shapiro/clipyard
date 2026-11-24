@@ -264,6 +264,79 @@ pub struct Overlay {
     pub png_base64: Option<String>,
     #[serde(default)]
     pub png_path: Option<String>,
+    /// The PNG is a sheet of states (word highlight, typewriter) switched at exact frames.
+    #[serde(default)]
+    pub sprite: Option<Sprite>,
+    /// In / Out / Loop movement.
+    #[serde(default)]
+    pub motion: Option<OverlayMotion>,
+}
+
+/// A sheet of equally sized cells, left to right then top to bottom.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sprite {
+    pub cols: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    /// `(frame, cell)`: from that frame of the overlay (0 first) the cell is shown.
+    pub runs: Vec<(u64, u32)>,
+}
+
+/// Text movement: keyframes (frames from `origin_ticks`) of offsets in pixels, scale, degrees and opacity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayMotion {
+    #[serde(default)]
+    pub x: Option<Vec<Keyframe>>,
+    #[serde(default)]
+    pub y: Option<Vec<Keyframe>>,
+    #[serde(default)]
+    pub scale: Option<Vec<Keyframe>>,
+    #[serde(default)]
+    pub rotation: Option<Vec<Keyframe>>,
+    #[serde(default)]
+    pub opacity: Option<Vec<Keyframe>>,
+    /// The cells are drawn at this scale (the largest the animation reaches).
+    pub s_max: f64,
+    pub origin_ticks: u64,
+}
+
+/// Keyframes per property for text movement (loops repeat their points).
+pub const MAX_TEXT_KEYFRAMES: usize = 600;
+/// Cells on one text sheet.
+pub const MAX_SPRITE_CELLS: usize = 4096;
+
+fn valid_text_track(list: &[Keyframe], lo: f64, hi: f64) -> bool {
+    !list.is_empty()
+        && list.len() <= MAX_TEXT_KEYFRAMES
+        && list.iter().enumerate().all(|(i, k)| k.t.abs() <= MAX_KEYFRAME_OFFSET && finite_in(k.v, lo, hi) && (k.ease == "linear" || k.ease == "smooth") && (i == 0 || k.t > list[i - 1].t))
+}
+
+fn valid_overlay_motion(m: &OverlayMotion) -> bool {
+    let track = |t: &Option<Vec<Keyframe>>, lo: f64, hi: f64| t.as_ref().map(|l| valid_text_track(l, lo, hi)).unwrap_or(true);
+    track(&m.x, -100_000.0, 100_000.0)
+        && track(&m.y, -100_000.0, 100_000.0)
+        && track(&m.scale, 0.01, 10.0)
+        && track(&m.rotation, -36_000.0, 36_000.0)
+        && track(&m.opacity, 0.0, 1.0)
+        && finite_in(m.s_max, 1.0, 10.0)
+        && m.scale.as_ref().map(|l| l.iter().all(|k| k.v <= m.s_max + 1e-9)).unwrap_or(true)
+        && (m.x.is_some() || m.y.is_some() || m.scale.is_some() || m.rotation.is_some() || m.opacity.is_some())
+}
+
+fn valid_sprite(sp: &Sprite, frames: u64) -> bool {
+    let cells = sp.runs.iter().map(|r| r.1 as usize + 1).max().unwrap_or(0);
+    sp.cols >= 1
+        && (1..=16_384).contains(&sp.cell_w)
+        && (1..=16_384).contains(&sp.cell_h)
+        && cells <= MAX_SPRITE_CELLS
+        && (sp.cols as u64 * sp.cell_w as u64) <= 16_384
+        && ((cells as u64).div_ceil(sp.cols as u64) * sp.cell_h as u64) <= 16_384
+        && !sp.runs.is_empty()
+        && sp.runs[0].0 == 0
+        && sp.runs.windows(2).all(|w| w[1].0 > w[0].0)
+        && sp.runs.last().map(|r| r.0 < frames).unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -601,6 +674,12 @@ impl RenderPlan {
             }
             if o.png_base64.is_none() && o.png_path.is_none() {
                 return Err(bad(format!("overlay {i} has no image")));
+            }
+            if o.sprite.as_ref().map(|sp| !valid_sprite(sp, o.end_ticks - o.start_ticks)).unwrap_or(false) {
+                return Err(bad(format!("overlay {i} sheet")));
+            }
+            if o.motion.as_ref().map(|m| !valid_overlay_motion(m) || m.origin_ticks > o.start_ticks).unwrap_or(false) {
+                return Err(bad(format!("overlay {i} animation")));
             }
         }
         let out = &self.output;

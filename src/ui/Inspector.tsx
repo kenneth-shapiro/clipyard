@@ -18,8 +18,8 @@ import type {
   KeyframeProp,
   MaskShape,
   ProjectDoc,
-  TextAlign,
   TextOverlay,
+  TextStyle,
   TransitionDirection,
   TransitionKind,
 } from '../model/types';
@@ -61,6 +61,8 @@ import {
   type VariantKind,
 } from '../state/store';
 import { AnimationTab } from './AnimationTab';
+import { TextAnimationPanel, TextBasicPanel } from './TextPanels';
+import { mergeStyle } from '../model/textStyle';
 import { AspectPicker } from './AspectPicker';
 import { fromDb, toDb } from './volume';
 import { ColorField, NumberField, RotationDial, Segmented, SliderField, TimecodeInput, Toggle } from './fields';
@@ -1429,13 +1431,41 @@ function TextArea({ label, value, onCommit }: { label: string; value: string; on
   );
 }
 
+type TextTab = 'text' | 'animation';
+let lastTextTab: TextTab = 'text';
+
+/** CapCut's Text / Animation tabs. */
+function TextTabs({ id, active, onChoose }: { id: string; active: TextTab; onChoose: (t: TextTab) => void }) {
+  return (
+    <div className="insp-tabs" role="tablist" aria-label="Text settings">
+      {(['text', 'animation'] as const).map((t) => (
+        <button key={t} role="tab" id={`${id}-tab-${t}`} aria-selected={active === t} className={active === t ? 'on' : ''} onClick={() => onChoose(t)}>
+          {t === 'text' ? 'Text' : 'Animation'}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function useTextTab(): [TextTab, (t: TextTab) => void] {
+  const [tab, setTab] = useState<TextTab>(lastTextTab);
+  return [
+    tab,
+    (t) => {
+      lastTextTab = t;
+      setTab(t);
+    },
+  ];
+}
+
 function TextInspector({ doc, t }: { doc: ProjectDoc; t: TextOverlay }) {
   const fps = doc.project.fps;
+  const [tab, setTab] = useTextTab();
   const upd = (label: string, patch: ops.TextPatch, k: string) => apply(label, (d) => ops.updateText(d, t.id, patch), `text:${t.id}:${k}`);
   return (
     <div className="insp">
       <header className="insp-head">
-        <span className="insp-kind">Text overlay</span>
+        <span className="insp-kind">Text</span>
         <h2>{t.text.split('\n')[0]}</h2>
       </header>
       <div className="insp-toolbar" role="toolbar" aria-label="Text actions">
@@ -1446,48 +1476,44 @@ function TextInspector({ doc, t }: { doc: ProjectDoc; t: TextOverlay }) {
           <IconTrash />
         </button>
       </div>
-      <Section title="Content">
-        <TextArea label="Text" value={t.text} onCommit={(v) => upd('Edit text', { text: v }, 'text')} />
-      </Section>
-      <Section title="Timing">
-        <div className="two-col">
-          <TimecodeInput label="Starts" value={t.startTicks} fps={fps} max={t.endTicks - 1} onCommit={(v) => upd('Text start', { startTicks: v }, 'start')} />
-          <TimecodeInput label="Ends" value={t.endTicks} fps={fps} min={t.startTicks + 1} onCommit={(v) => upd('Text end', { endTicks: v }, 'end')} />
+      <TextTabs id="text" active={tab} onChoose={setTab} />
+      {tab === 'text' ? (
+        <div role="tabpanel" aria-labelledby="text-tab-text">
+          <Section title="Basic">
+            <TextArea label="Text" value={t.text} onCommit={(v) => upd('Edit text', { text: v }, 'text')} />
+            <TextBasicPanel idKey={t.id} style={t.style} update={(label, patch, k) => upd(label, { style: patch }, k)} />
+          </Section>
+          <Section title="Position and timing">
+            <SliderField label="Horizontal" value={t.x} min={-0.5} max={1.5} step={0.005} scale={100} unit="%" onChange={(v) => upd('Move text', { x: v }, 'x')} />
+            <SliderField label="Vertical" value={t.y} min={-0.5} max={1.5} step={0.005} scale={100} unit="%" onChange={(v) => upd('Move text', { y: v }, 'y')} />
+            <div className="two-col">
+              <TimecodeInput label="Starts" value={t.startTicks} fps={fps} max={t.endTicks - 1} onCommit={(v) => upd('Text start', { startTicks: v }, 'start')} />
+              <TimecodeInput label="Ends" value={t.endTicks} fps={fps} min={t.startTicks + 1} onCommit={(v) => upd('Text end', { endTicks: v }, 'end')} />
+            </div>
+          </Section>
         </div>
-      </Section>
-      <Section title="Style">
-        <SliderField label="Size" value={t.fontSize} min={8} max={400} step={1} unit="px" onChange={(v) => upd('Text size', { fontSize: v }, 'size')} />
-        <ColorField label="Colour" value={t.color} onChange={(v) => upd('Text colour', { color: v }, 'color')} />
-        <Toggle label="Bold" checked={t.bold} onChange={(v) => upd('Bold', { bold: v }, 'bold')} />
-        <Segmented<TextAlign>
-          label="Alignment"
-          value={t.align}
-          onChange={(v) => upd('Align text', { align: v }, 'align')}
-          options={[
-            { value: 'left', label: 'Left' },
-            { value: 'center', label: 'Centre' },
-            { value: 'right', label: 'Right' },
-          ]}
-        />
-        <Toggle label="Backing box" checked={t.boxColor !== null} onChange={(v) => upd('Text box', { boxColor: v ? '#111216' : null }, 'box')} />
-        {t.boxColor !== null && (
-          <>
-            <ColorField label="Box colour" value={t.boxColor} onChange={(v) => upd('Box colour', { boxColor: v }, 'boxc')} />
-            <SliderField label="Box opacity" value={t.boxOpacity} min={0} max={1} step={0.05} scale={100} unit="%" onChange={(v) => upd('Box opacity', { boxOpacity: v }, 'boxo')} />
-          </>
-        )}
-      </Section>
-      <Section title="Position">
-        <SliderField label="Horizontal" value={t.x} min={-0.5} max={1.5} step={0.005} scale={100} unit="%" onChange={(v) => upd('Move text', { x: v }, 'x')} />
-        <SliderField label="Vertical" value={t.y} min={-0.5} max={1.5} step={0.005} scale={100} unit="%" onChange={(v) => upd('Move text', { y: v }, 'y')} />
-      </Section>
+      ) : (
+        <div role="tabpanel" aria-labelledby="text-tab-animation">
+          <TextAnimationPanel anim={t.anim} target={t.id} dur={t.endTicks - t.startTicks} fps={fps} what="the text" />
+        </div>
+      )}
     </div>
   );
 }
 
+let applyToAllCaptions = true;
+
 function CaptionInspector({ doc, cue }: { doc: ProjectDoc; cue: CaptionCue }) {
   const fps = doc.project.fps;
+  const [tab, setTab] = useTextTab();
+  const [all, setAll] = useState(applyToAllCaptions);
+  const cs = doc.captionStyle;
+  const style = mergeStyle(cs.style, cue.style);
   const upd = (label: string, patch: Partial<Omit<CaptionCue, 'id'>>, k: string) => apply(label, (d) => ops.updateCue(d, cue.id, patch), `cue:${cue.id}:${k}`);
+  const updStyle = (label: string, patch: Partial<TextStyle>, k: string) =>
+    all ? apply(label, (d) => ops.setCaptionStyle(d, { style: patch }), `capstyle:${k}`) : apply(label, (d) => ops.setCueStyle(d, cue.id, patch), `cue:${cue.id}:style-${k}`);
+  const setCap = (label: string, patch: ops.CaptionStylePatch, k: string) => apply(label, (d) => ops.setCaptionStyle(d, patch), `capstyle:${k}`);
+  const hl = cs.highlight;
   return (
     <div className="insp">
       <header className="insp-head">
@@ -1499,17 +1525,58 @@ function CaptionInspector({ doc, cue }: { doc: ProjectDoc; cue: CaptionCue }) {
           <IconTrash />
         </button>
       </div>
-      <Section title="Wording">
-        <TextArea label="Caption text" value={cue.text} onCommit={(v) => upd('Edit caption', { text: v }, 'text')} />
-      </Section>
-      <Section title="Timing">
-        <div className="two-col">
-          <TimecodeInput label="Starts" value={cue.startTicks} fps={fps} max={cue.endTicks - 1} onCommit={(v) => upd('Caption start', { startTicks: v }, 'start')} />
-          <TimecodeInput label="Ends" value={cue.endTicks} fps={fps} min={cue.startTicks + 1} onCommit={(v) => upd('Caption end', { endTicks: v }, 'end')} />
+      <TextTabs id="caption" active={tab} onChoose={setTab} />
+      {!cs.enabled && <p className="notice warn">Captions are not burned in. Turn on “Burn captions into the video” in the Captions panel.</p>}
+      {tab === 'text' ? (
+        <div role="tabpanel" aria-labelledby="caption-tab-text">
+          <Section title="Wording and timing">
+            <TextArea label="Caption text" value={cue.text} onCommit={(v) => upd('Edit caption', { text: v }, 'text')} />
+            <div className="two-col">
+              <TimecodeInput label="Starts" value={cue.startTicks} fps={fps} max={cue.endTicks - 1} onCommit={(v) => upd('Caption start', { startTicks: v }, 'start')} />
+              <TimecodeInput label="Ends" value={cue.endTicks} fps={fps} min={cue.startTicks + 1} onCommit={(v) => upd('Caption end', { endTicks: v }, 'end')} />
+            </div>
+            <p className="panel-hint">Shown for {formatSeconds((cue.endTicks - cue.startTicks) / fps)}.</p>
+          </Section>
+          <Section title="Basic">
+            <label className="check-inline">
+              <input
+                type="checkbox"
+                checked={all}
+                onChange={(e) => {
+                  applyToAllCaptions = e.target.checked;
+                  setAll(e.target.checked);
+                }}
+              />
+              <span>Apply to all captions</span>
+            </label>
+            {!all && cue.style && (
+              <button className="link-btn" onClick={() => apply('Caption style', (d) => ops.setCueStyle(d, cue.id, null))}>
+                Use the shared caption style for this caption
+              </button>
+            )}
+            <TextBasicPanel idKey={cue.id} style={style} update={updStyle} />
+            <SliderField label="Distance from bottom" value={cs.bottomMargin} min={0} max={0.6} step={0.01} scale={100} unit="%" onChange={(v) => setCap('Caption position', { bottomMargin: v }, 'margin')} />
+          </Section>
+          <Section title="Word highlight">
+            <Segmented<'off' | 'color' | 'box'>
+              label="Spoken word"
+              value={hl ? hl.mode : 'off'}
+              onChange={(v) => setCap('Word highlight', { highlight: v === 'off' ? null : { mode: v, color: hl?.color ?? (v === 'box' ? '#7c4dff' : '#ffd400') } }, 'hl')}
+              options={[
+                { value: 'off', label: 'Off' },
+                { value: 'color', label: 'Colour', title: 'The spoken word changes colour' },
+                { value: 'box', label: 'Box', title: 'The spoken word gets a box behind it' },
+              ]}
+            />
+            {hl && <ColorField label={hl.mode === 'box' ? 'Box colour' : 'Highlight colour'} value={hl.color} onChange={(v) => setCap('Highlight colour', { highlight: { ...hl, color: v } }, 'hlc')} />}
+            <p className="panel-hint">{cue.words?.length ? 'Lights up each word as it is spoken (all captions).' : 'Works on auto captions, which know when each word is spoken.'}</p>
+          </Section>
         </div>
-        <p className="panel-hint">Shown for {formatSeconds((cue.endTicks - cue.startTicks) / fps)}. Style is shared by all captions (Captions tab).</p>
-        {!doc.captionStyle.enabled && <p className="notice warn">Captions are not burned in. Turn on “Burn captions into the video” in the Captions tab.</p>}
-      </Section>
+      ) : (
+        <div role="tabpanel" aria-labelledby="caption-tab-animation">
+          <TextAnimationPanel anim={cs.anim} target="captions" dur={cue.endTicks - cue.startTicks} fps={fps} what="each caption" />
+        </div>
+      )}
     </div>
   );
 }

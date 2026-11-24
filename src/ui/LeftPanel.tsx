@@ -1,10 +1,14 @@
-import { useEffect, useState, type KeyboardEvent, type ReactNode, type PointerEvent as RPointerEvent } from 'react';
+import { useEffect, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type PointerEvent as RPointerEvent } from 'react';
 import { FILTERS, filterById, NEUTRAL_ADJUST } from '../model/look';
 import * as ops from '../model/ops';
+import { CAPTION_LENGTHS, SPEECH_LANGUAGES, type CaptionLength } from '../model/autoCaptions';
+import { CAPTION_TEMPLATES, matchesTemplate } from '../model/captionTemplates';
 import { describeCue } from '../model/srt';
+import { DEFAULT_SHADOW, TEXT_PRESETS } from '../model/textStyle';
+import { lookCss } from './TextPanels';
 import { formatSeconds, formatTimecode } from '../model/ticks';
 import type { Asset, ClipFilter, ProjectDoc, TransitionDirection, TransitionKind } from '../model/types';
-import { backend } from '../platform/backend';
+import { backend, isDesktop } from '../platform/backend';
 import {
   addAssetToTimeline,
   addCaptionAtPlayhead,
@@ -14,6 +18,11 @@ import {
   applyLook,
   applyTransitionNearPlayhead,
   applyTransitionToClip,
+  autoCaptions,
+  cancelSpeechJob,
+  installSpeech,
+  loadSpeechStatus,
+  removeSpeechModel,
   cancelProxy,
   deletePreset,
   docOf,
@@ -39,7 +48,7 @@ import {
   type PanelDrag,
   type Selection,
 } from '../state/store';
-import { ColorField, SliderField, Toggle } from './fields';
+import { Toggle } from './fields';
 import {
   IconAdjust,
   IconCaptions,
@@ -254,22 +263,50 @@ function TextPanel() {
   const fps = doc.project.fps;
   return (
     <div className="text-panel">
-      <div className="panel-actions grid3">
+      <p className="panel-sub">Add text</p>
+      <ul className="gallery preset-gallery add-text" aria-label="Add text">
+        <li className="tile">
+          <button className="tile-main" onClick={() => addTextAtPlayhead('plain')} aria-label="Add default text" title="Default text">
+            <span className="tile-thumb preset-thumb" aria-hidden="true">
+              <span className="preset-aa" style={lookCss({ color: '#ffffff', stroke: null, shadow: { ...DEFAULT_SHADOW }, background: null })}>
+                Default
+              </span>
+            </span>
+          </button>
+        </li>
+        {TEXT_PRESETS.map((p) => (
+          <li className="tile" key={p.id}>
+            <button className="tile-main" onClick={() => addTextAtPlayhead('plain', { ...p.look })} aria-label={`Add text: ${p.name}`} title={p.name} data-text-preset={p.id}>
+              <span className="tile-thumb preset-thumb" aria-hidden="true">
+                <span className="preset-aa" style={lookCss(p.look)}>
+                  Aa
+                </span>
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      <div className="panel-actions grid2">
         <button className="btn" onClick={() => addTextAtPlayhead('title')}>
           <IconPlus size={14} /> Title
         </button>
         <button className="btn" onClick={() => addTextAtPlayhead('lower')}>
           <IconPlus size={14} /> Lower third
         </button>
-        <button className="btn" onClick={() => addTextAtPlayhead('plain')}>
-          <IconPlus size={14} /> Plain
+      </div>
+      <div className="panel-actions grid2">
+        <button className="btn" onClick={() => store.set({ leftTab: 'captions' })}>
+          Auto captions
+        </button>
+        <button className="btn" onClick={() => void importSrtDialog()} title="Import a caption file (.srt)">
+          Local captions
         </button>
       </div>
-      <p className="panel-hint">New text starts at the playhead and lasts 3 seconds. Drag it on the canvas or set it in the inspector.</p>
+      <p className="panel-hint">New text starts at the playhead and lasts 3 seconds. Style and animate it in the inspector.</p>
       {doc.textOverlays.length === 0 ? (
         <div className="empty small">
           <p className="empty-title">No text yet</p>
-          <p>Add a title, a lower third or plain text.</p>
+          <p>Pick a style above to add text.</p>
         </div>
       ) : (
         <ul className="item-list" aria-label="Text overlays">
@@ -298,14 +335,178 @@ function TextPanel() {
   );
 }
 
+const mb = (bytes: number) => `${Math.round(bytes / 1048576)} MB`;
+
+/** Choices kept while the app is open. */
+const autoPrefs = { language: 'auto', length: 'medium' as CaptionLength, removeFillers: false, replace: true, hints: '', model: '' };
+
+/** CapCut's Auto captions: recognise the speech on the timeline and add captions. */
+function AutoCaptions({ hasCaptions }: { hasCaptions: boolean }) {
+  const speech = useEditor((s) => s.speech);
+  const [o, setO] = useState(autoPrefs);
+  const set = (patch: Partial<typeof autoPrefs>) => {
+    Object.assign(autoPrefs, patch);
+    setO({ ...autoPrefs });
+  };
+  useEffect(() => {
+    if (!speech.status) void loadSpeechStatus();
+  }, [speech.status]);
+  const st = speech.status;
+  const modelId = o.model || st?.defaultModel || 'small';
+  const model = st?.models.find((m) => m.id === modelId);
+  const ready = !!st?.engineInstalled && !!model?.installed;
+  const job = speech.job;
+  const needBytes = (st && !st.engineInstalled ? st.engineSizeBytes : 0) + (model && !model.installed ? model.sizeBytes : 0);
+  return (
+    <section className="auto-captions" aria-label="Auto captions">
+      <p className="panel-sub">Auto captions</p>
+      <p className="panel-hint">Recognises the speech on the timeline and adds captions, with each word timed. Runs on this computer; your sound never leaves it.</p>
+      <div className="field">
+        <label className="field-label" htmlFor="ac-lang">
+          Spoken language
+        </label>
+        <select id="ac-lang" className="select" value={o.language} onChange={(e) => set({ language: e.target.value })} disabled={!!job}>
+          {SPEECH_LANGUAGES.map((l) => (
+            <option key={l.code} value={l.code}>
+              {l.name}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="field">
+        <label className="field-label" htmlFor="ac-length">
+          Caption length
+        </label>
+        <select id="ac-length" className="select" value={o.length} onChange={(e) => set({ length: e.target.value as CaptionLength })} disabled={!!job}>
+          {(Object.keys(CAPTION_LENGTHS) as CaptionLength[]).map((k) => (
+            <option key={k} value={k}>
+              {CAPTION_LENGTHS[k].label}
+            </option>
+          ))}
+        </select>
+      </div>
+      <Toggle label="Identify filler words" checked={o.removeFillers} onChange={(v) => set({ removeFillers: v })} disabled={!!job} hint="Leaves um, uh and the like out of the captions." />
+      <details className="style-details">
+        <summary>More options</summary>
+        <div className="field">
+          <label className="field-label" htmlFor="ac-hints">
+            Names and words to expect
+          </label>
+          <input id="ac-hints" className="input" value={o.hints} maxLength={300} placeholder="e.g. Shappy, KVK, Rise of Kingdoms" onChange={(e) => set({ hints: e.target.value })} disabled={!!job} />
+        </div>
+        <div className="field">
+          <label className="field-label" htmlFor="ac-model">
+            Speech model
+          </label>
+          <select id="ac-model" className="select" value={modelId} onChange={(e) => set({ model: e.target.value })} disabled={!!job}>
+            {(st?.models ?? []).map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name} · {mb(m.sizeBytes)}
+                {m.installed ? ' · downloaded' : ''}
+              </option>
+            ))}
+          </select>
+          {model && <p className="field-hint">{model.note}</p>}
+          {model?.installed && st && st.models.filter((m) => m.installed).length > 1 && (
+            <button className="link-btn" onClick={() => void removeSpeechModel(model.id)} disabled={!!job}>
+              Delete this model ({mb(model.sizeBytes)})
+            </button>
+          )}
+        </div>
+      </details>
+      {job ? (
+        <div className="job-progress" role="status">
+          <span>
+            {job.kind === 'install' ? 'Downloading speech recognition' : job.note.replace(/…$/, '')} · {Math.round(job.progress * 100)}%
+          </span>
+          <progress max={1} value={job.progress} aria-label={job.kind === 'install' ? 'Download progress' : 'Recognition progress'} />
+          <button className="btn small" onClick={() => void cancelSpeechJob()}>
+            Cancel
+          </button>
+        </div>
+      ) : !isDesktop() ? (
+        <p className="notice">Auto captions work in the desktop app.</p>
+      ) : !st ? null : !ready ? (
+        <div className="notice download-card">
+          <p>
+            Auto captions need speech recognition (whisper.cpp, free and open source): a one-time download of {mb(needBytes)} into Clipyard’s data folder, checked before use.
+          </p>
+          <button className="btn primary" onClick={() => void installSpeech(modelId)}>
+            Download ({mb(needBytes)})
+          </button>
+        </div>
+      ) : (
+        <div className="generate-row">
+          <label className="check-inline">
+            <input type="checkbox" checked={o.replace && hasCaptions} onChange={(e) => set({ replace: e.target.checked })} disabled={!hasCaptions} />
+            <span>Delete current captions</span>
+          </label>
+          <button
+            className="btn primary"
+            onClick={() => void autoCaptions({ model: modelId, language: o.language, hints: o.hints, length: o.length, removeFillers: o.removeFillers, replace: o.replace || !hasCaptions })}
+          >
+            Generate
+          </button>
+        </div>
+      )}
+      {speech.error && (
+        <p className="notice warn" role="alert">
+          {speech.error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** CapCut's caption Templates: a ready-made look (most with the word highlight) for every caption. */
+function CaptionTemplates({ hasWords }: { hasWords: boolean }) {
+  const doc = useEditor(docOf)!;
+  const cs = doc.captionStyle;
+  return (
+    <section className="caption-templates" aria-label="Caption templates">
+      <p className="panel-sub">Templates</p>
+      <ul className="gallery template-gallery" aria-label="Caption templates">
+        {CAPTION_TEMPLATES.map((t) => {
+          const on = matchesTemplate(cs.style, cs.highlight, t);
+          const word = (hl: boolean): CSSProperties =>
+            hl && t.highlight ? (t.highlight.mode === 'box' ? { background: t.highlight.color, borderRadius: 4, padding: '0 3px' } : { color: t.highlight.color }) : {};
+          const sample = t.look.textCase === 'upper' ? ['THE', 'QUICK'] : ['The', 'quick'];
+          return (
+            <li key={t.id} className={`tile${on ? ' on' : ''}`}>
+              <button
+                className="tile-main"
+                aria-pressed={on}
+                aria-label={`${on ? 'Selected: ' : 'Use caption template '}${t.name}`}
+                title={t.name}
+                data-caption-template={t.id}
+                onClick={() => apply(`Caption template: ${t.name}`, (d) => ops.setCaptionStyle(d, { style: { ...t.look }, highlight: t.highlight, enabled: true }))}
+              >
+                <span className="tile-thumb template-thumb" aria-hidden="true">
+                  <span className="template-sample" style={{ ...lookCss(t.look), fontWeight: t.look.bold ? 800 : 500 }}>
+                    {sample[0]} <span style={word(true)}>{sample[1]}</span>
+                  </span>
+                </span>
+                <span className="tile-name">{t.name}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      <p className="panel-hint">{hasWords ? 'Applies to every caption. Word highlights follow the speech.' : 'Applies to every caption. Word highlights need auto captions (they know when each word is spoken).'}</p>
+    </section>
+  );
+}
+
 function CaptionsPanel() {
   const doc = useEditor(docOf)!;
   const sel = useEditor((s) => s.selection);
   const style = doc.captionStyle;
   const fps = doc.project.fps;
-  const setStyle = (patch: Partial<typeof style>, key: string) => apply('Caption style', (d) => ops.setCaptionStyle(d, patch), `capstyle:${key}`);
   return (
     <div className="captions-panel">
+      <AutoCaptions hasCaptions={doc.captions.length > 0} />
+      {doc.captions.length > 0 && <CaptionTemplates hasWords={doc.captions.some((c) => !!c.words?.length)} />}
+      <p className="panel-sub">Captions</p>
       <div className="panel-actions grid2">
         <button className="btn" onClick={() => void importSrtDialog()}>
           <IconImport size={14} /> Import .srt
@@ -314,24 +515,16 @@ function CaptionsPanel() {
           <IconPlus size={14} /> Add at playhead
         </button>
       </div>
-      <Toggle label="Burn captions into the video" checked={style.enabled} onChange={(v) => setStyle({ enabled: v }, 'enabled')} hint="Shown in the preview and drawn into the export." />
-      <details className="style-details">
-        <summary>Caption style</summary>
-        <SliderField label="Size" value={style.fontSize} min={12} max={160} step={1} unit="px" onChange={(v) => setStyle({ fontSize: v }, 'size')} />
-        <SliderField label="Distance from bottom" value={style.bottomMargin} min={0} max={0.6} step={0.01} scale={100} unit="%" onChange={(v) => setStyle({ bottomMargin: v }, 'margin')} />
-        <ColorField label="Text colour" value={style.color} onChange={(v) => setStyle({ color: v }, 'color')} />
-        <Toggle label="Backing box" checked={style.boxColor !== null} onChange={(v) => setStyle({ boxColor: v ? '#000000' : null }, 'box')} />
-        {style.boxColor !== null && (
-          <>
-            <ColorField label="Box colour" value={style.boxColor} onChange={(v) => setStyle({ boxColor: v }, 'boxcolor')} />
-            <SliderField label="Box opacity" value={style.boxOpacity} min={0} max={1} step={0.05} scale={100} unit="%" onChange={(v) => setStyle({ boxOpacity: v }, 'boxop')} />
-          </>
-        )}
-      </details>
+      <Toggle
+        label="Burn captions into the video"
+        checked={style.enabled}
+        onChange={(v) => apply('Caption style', (d) => ops.setCaptionStyle(d, { enabled: v }), 'capstyle:enabled')}
+        hint="Shown in the preview and drawn into the export."
+      />
       {doc.captions.length === 0 ? (
         <div className="empty small">
           <p className="empty-title">No captions</p>
-          <p>Import a SubRip (.srt) file or add captions by hand. Automatic transcription is not included.</p>
+          <p>Create them from the speech above, import a SubRip (.srt) file, or add them by hand.</p>
         </div>
       ) : (
         <>
@@ -365,7 +558,7 @@ function CaptionsPanel() {
           </ul>
         </>
       )}
-      <p className="panel-hint">Tip: select a caption, then edit its wording and timing in the inspector or drag its edges on the timeline.</p>
+      <p className="panel-hint">Select a caption to edit its wording and timing, style every caption (Text tab) or animate them (Animation tab).</p>
     </div>
   );
 }

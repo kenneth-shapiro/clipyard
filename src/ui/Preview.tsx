@@ -408,7 +408,7 @@ function SelectionBox({
             apply('Move text', (d) => ops.updateText(d, text.id, { x: text.x + dx / W, y: text.y + dy / H }), key);
           } else {
             const k = Math.max(0.1, (rect.w + dx * 2) / rect.w);
-            apply('Resize text', (d) => ops.updateText(d, text.id, { fontSize: Math.round(text.fontSize * k) }), key);
+            apply('Resize text', (d) => ops.updateText(d, text.id, { style: { fontSize: Math.round(text.style.fontSize * k) } }), key);
           }
         },
         () => onSnap({ x: null, y: null }),

@@ -20,6 +20,7 @@ import {
   type QualityPreset,
   type RasterizedOverlay,
 } from '../model/renderPlan';
+import { buildCaptions, type CaptionLength } from '../model/autoCaptions';
 import { cuesInRange, MAX_SRT_BYTES, parseSrt, writeSrt } from '../model/srt';
 import { durationSecToTicks, formatTimecode } from '../model/ticks';
 import {
@@ -33,13 +34,14 @@ import {
   type RenderJob,
   type Ticks,
   type TransitionDirection,
+  type TextStyle,
   type TransitionKind,
 } from '../model/types';
-import { backend, errorKind, errorMessage, isDesktop, type EncoderSupport, type FfmpegTools, type MediaInfo, type RenderOutcome } from '../platform/backend';
+import { backend, errorKind, errorMessage, isDesktop, type EncoderSupport, type FfmpegTools, type MediaInfo, type RenderOutcome, type SpeechStatus } from '../platform/backend';
 import type { LutTable } from '../render/effectsGL';
 import { rasterizeMask } from '../render/maskRaster';
 import type { PreviewEngine } from '../render/previewEngine';
-import { rasterizeOverlay } from '../render/textRaster';
+import { rasterizeTextForExport } from '../render/textExport';
 import { loadLookPresets, loadLutLibrary, saveLookPresets, saveLutLibrary, type LookPreset } from '../ui/prefs';
 
 // ───────────────────────────── tiny store ─────────────────────────────
@@ -163,6 +165,14 @@ export interface EditorState {
   maskEditing: string | null;
   /** A guide being dragged out of a ruler (project pixels). */
   guideDraft: { axis: 'x' | 'y'; v: number } | null;
+  /** Auto captions: what is installed, and a download or transcription in progress. */
+  speech: SpeechState;
+}
+
+export interface SpeechState {
+  status: SpeechStatus | null;
+  job: { kind: 'install' | 'transcribe'; id: string; progress: number; note: string } | null;
+  error: string | null;
 }
 
 export type LeftTab = 'media' | 'text' | 'captions' | 'transitions' | 'filters' | 'adjustment';
@@ -216,6 +226,7 @@ export const store = new Store<EditorState>({
   lutLibrary: typeof window === 'undefined' ? [] : loadLutLibrary(),
   maskEditing: null,
   guideDraft: null,
+  speech: { status: null, job: null, error: null },
 });
 
 /** Playhead lives in its own store so 60 fps updates don't re-render the whole editor. */
@@ -1669,17 +1680,21 @@ export function duplicateSelection() {
   pastePayload(payload, end, 'Duplicate');
 }
 
-export function addTextAtPlayhead(preset: 'title' | 'lower' | 'plain' = 'plain') {
+/**
+ * Add text at the playhead: plain, a title, a lower third, or (CapCut's text styles) plain text
+ * with a preset look.
+ */
+export function addTextAtPlayhead(preset: 'title' | 'lower' | 'plain' = 'plain', look?: Partial<TextStyle>) {
   let id = '';
   apply('Add text', (d) => {
     const r = ops.addText(d, playhead(), preset === 'title' ? 'Your title' : preset === 'lower' ? 'Name · Place' : 'Your text here');
     id = r.id;
+    const s = Math.min(d.project.width, d.project.height);
     if (preset === 'lower') {
-      const s = Math.min(d.project.width, d.project.height);
-      return ops.updateText(r.doc, id, { y: 0.78, fontSize: Math.round(s * 0.05), boxColor: '#111216', boxOpacity: 0.7, bold: false });
+      return ops.updateText(r.doc, id, { y: 0.78, style: { fontSize: Math.round(s * 0.05), bold: false, shadow: null, background: { color: '#111216', opacity: 0.7, roundness: 0.22, padding: 40 } } });
     }
-    if (preset === 'title') return ops.updateText(r.doc, id, { y: 0.4, fontSize: Math.round(Math.min(d.project.width, d.project.height) * 0.1) });
-    return r.doc;
+    if (preset === 'title') return ops.updateText(r.doc, id, { y: 0.4, style: { fontSize: Math.round(s * 0.1), ...look } });
+    return look ? ops.updateText(r.doc, id, { style: look }) : r.doc;
   });
   if (id) {
     select({ kind: 'text', id });
@@ -1838,7 +1853,7 @@ export async function startExport(outputPath: string, options: QualityPreset | P
     const raster = new Map<string, RasterizedOverlay>();
     const masks = new Map<string, PlanImage>();
     if (!audioOnly) {
-      for (const o of comp.overlays) raster.set(o.id, await rasterizeOverlay(o.spec));
+      for (const [id, r] of await rasterizeTextForExport(comp.overlays)) raster.set(id, r);
       // Masks are drawn by the same renderer the preview uses, at the size the export processes the clip.
       for (const l of comp.video) if (l.effects?.mask) masks.set(l.clipId, { pngBase64: await rasterizeMask(l.effects.mask, l.size.w, l.size.h) });
     }
@@ -1998,6 +2013,103 @@ export async function loadSampleProject() {
   }
 }
 
+// ───────────────────────────── auto captions ─────────────────────────────
+
+const setSpeech = (patch: Partial<SpeechState>) => store.set({ speech: { ...store.get().speech, ...patch } });
+
+export async function loadSpeechStatus(): Promise<SpeechStatus | null> {
+  if (!isDesktop()) return null;
+  try {
+    const status = await backend.speechStatus();
+    setSpeech({ status });
+    return status;
+  } catch (e) {
+    setSpeech({ error: errorMessage(e) });
+    return null;
+  }
+}
+
+/** Download the speech engine (when missing) and a speech model, with progress and Cancel. */
+export async function installSpeech(model: string): Promise<boolean> {
+  if (store.get().speech.job) return false;
+  const id = newId('speech');
+  setSpeech({ job: { kind: 'install', id, progress: 0, note: 'Downloading speech recognition…' }, error: null });
+  try {
+    const status = await backend.installSpeech(id, model);
+    setSpeech({ status, job: null });
+    toast('info', 'Speech recognition is ready.');
+    return true;
+  } catch (e) {
+    setSpeech({ job: null, error: errorKind(e) === 'cancelled' ? null : errorMessage(e) });
+    return false;
+  }
+}
+
+export async function removeSpeechModel(model: string): Promise<void> {
+  try {
+    setSpeech({ status: await backend.removeSpeechModel(model) });
+  } catch (e) {
+    toast('error', errorMessage(e));
+  }
+}
+
+export async function cancelSpeechJob(): Promise<void> {
+  const job = store.get().speech.job;
+  if (job) await backend.cancelJob(job.id);
+}
+
+export interface AutoCaptionOptions {
+  model: string;
+  language: string;
+  hints: string;
+  length: CaptionLength;
+  removeFillers: boolean;
+  /** Replace the captions there are (CapCut's "Clear current captions"); otherwise add to them. */
+  replace: boolean;
+}
+
+/**
+ * CapCut's Auto captions: mix the timeline's sound, recognise the speech on this computer, and
+ * turn it into captions (one undo step). The word timings are kept for the word highlight.
+ */
+export async function autoCaptions(o: AutoCaptionOptions): Promise<number> {
+  const d = currentDoc();
+  if (store.get().speech.job || !requireFfmpeg()) return 0;
+  const missing = exportProblems(d, offlineAssetIds());
+  if (missing.length) {
+    setSpeech({ error: missing.join(' ') });
+    return 0;
+  }
+  const id = newId('speech');
+  setSpeech({ job: { kind: 'transcribe', id, progress: 0, note: 'Preparing the sound…' }, error: null });
+  try {
+    const comp = buildComposition(d, exportSize(d, DEFAULT_EXPORT.resolution));
+    if (!comp.audio.length) throw new EditError('There is no sound on the timeline to turn into captions.');
+    const reversedPaths = new Map<string, string>();
+    for (const assetId of reversedAssetsNeeded(comp)) reversedPaths.set(assetId, await startVariant(assetId, 'reverse'));
+    const plan = buildRenderPlan(d, comp, new Map(), outputSettings('timeline.wav', 'standard', { format: 'wav' }), reversedPaths);
+    setSpeech({ job: { kind: 'transcribe', id, progress: 0, note: 'Recognising speech…' } });
+    const t = await backend.startTranscription(id, plan, { model: o.model, language: o.language, hints: o.hints });
+    const cues = buildCaptions(t, { fps: d.project.fps, offsetTicks: 0, length: o.length, removeFillers: o.removeFillers, maxTicks: d.project.durationTicks });
+    setSpeech({ job: null });
+    if (!cues.length) {
+      toast('info', 'No speech was found on the timeline.');
+      return 0;
+    }
+    apply('Auto captions', (doc) => {
+      const next = ops.importCaptions(doc, cues, o.replace ? 'replace' : 'append');
+      return next.captionStyle.enabled ? next : ops.setCaptionStyle(next, { enabled: true });
+    });
+    const first = currentDoc().captions.find((c) => c.startTicks === cues[0].startTicks && c.words);
+    if (first) select({ kind: 'caption', id: first.id });
+    toast('info', `Added ${cues.length} caption${cues.length > 1 ? 's' : ''}${t.language ? ` (${t.language.toUpperCase()})` : ''}.`);
+    return cues.length;
+  } catch (e) {
+    setSpeech({ job: null, error: errorKind(e) === 'cancelled' ? null : errorMessage(e) });
+    return 0;
+  }
+}
+
 // ───────────────────────────── startup ─────────────────────────────
 
 let started = false;
@@ -2013,6 +2125,10 @@ export async function initApp() {
   void backend.onRenderProgress(({ jobId, progress }) => {
     const ex = store.get().export;
     if (ex.job?.id === jobId && ex.phase === 'running') store.set({ export: { ...ex, job: { ...ex.job, progress } } });
+  });
+  void backend.onSpeechProgress(({ jobId, progress }) => {
+    const sp = store.get().speech;
+    if (sp.job?.id === jobId) store.set({ speech: { ...sp, job: { ...sp.job, progress } } });
   });
   void backend.onProxyProgress(({ jobId, progress }) => {
     const st = store.get().assetStatus;
@@ -2123,6 +2239,11 @@ function exposeTestHooks() {
       verificationChecks,
       openExport,
       closeExport,
+      addTextAtPlayhead,
+      loadSpeechStatus,
+      installSpeech,
+      autoCaptions,
+      cancelSpeechJob,
     },
     lutTables,
     engine: () => engine,

@@ -346,14 +346,74 @@ pub fn ensure_thumbnails(tools: &FfmpegTools, path: &Path, kind: &str, has_audio
     Thumbs { thumb_path: info.thumb_path, strip_path: info.strip_path, wave_path: info.wave_path }
 }
 
-fn waveform(tools: &FfmpegTools, src: &OsString, out: &Path) -> bool {
+/// Version of waveform pictures. Pictures drawn with older rules (thin, centred, at the raw level)
+/// have other names, so they are redrawn instead of reused.
+const WAVE_SUFFIX: &str = "_wave_v2.png";
+/// Waveform columns per second of sound, so zooming in on the timeline still shows detail.
+const WAVE_COLUMNS_PER_SEC: f64 = 40.0;
+const WAVE_MIN_WIDTH: u32 = 1200;
+const WAVE_MAX_WIDTH: u32 = 16000;
+const WAVE_HEIGHT: u32 = 72;
+/// The most a quiet file's waveform is boosted, so near-silence stays flat instead of showing hiss.
+const WAVE_MAX_BOOST_DB: f64 = 40.0;
+
+/// True when `path` is a waveform drawn with the current rules (so it can be kept).
+pub fn is_current_wave(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(WAVE_SUFFIX))
+}
+
+/// Width of the waveform picture for this much sound.
+fn wave_width(duration_sec: f64) -> u32 {
+    let w = if duration_sec.is_finite() { (duration_sec.max(0.0) * WAVE_COLUMNS_PER_SEC).round() } else { 0.0 };
+    (w as u32).clamp(WAVE_MIN_WIDTH, WAVE_MAX_WIDTH)
+}
+
+/// Loudest sample of the first audio stream, in dB below full scale (`None` when it can't be read).
+fn peak_db(tools: &FfmpegTools, src: &OsString) -> Option<f64> {
+    let out = command(&tools.ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-loglevel", "info", "-i"])
+        .arg(src)
+        .args(["-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .ok()?;
+    parse_max_volume(&String::from_utf8_lossy(&out.stderr))
+}
+
+fn parse_max_volume(log: &str) -> Option<f64> {
+    let line = log.lines().rev().find(|l| l.contains("max_volume:"))?;
+    let v = line.split("max_volume:").nth(1)?.trim().trim_end_matches("dB").trim();
+    v.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// How much to raise a file's level so its loudest moment fills the waveform's height.
+fn wave_boost_db(peak_db: Option<f64>) -> f64 {
+    peak_db.map(|p| (-p).clamp(0.0, WAVE_MAX_BOOST_DB)).unwrap_or(0.0)
+}
+
+/// The ffmpeg filter that draws the waveform: the sound's peaks as bars rising from the bottom
+/// (like CapCut's), scaled so the file's loudest moment reaches the top.
+fn wave_filter(width: u32, boost_db: f64) -> String {
+    format!(
+        "[0:a:0]aformat=channel_layouts=mono,volume={boost_db:.1}dB,\
+         showwavespic=s={width}x{h2}:colors=0x5fd4c4:filter=peak:draw=full:scale=lin,\
+         crop=iw:ih/2:0:0[wave]",
+        h2 = WAVE_HEIGHT * 2
+    )
+}
+
+/// Draw the waveform of `src`'s first audio stream into `out` (reused when it exists). Removes the
+/// picture older versions drew for the same media.
+fn waveform(tools: &FfmpegTools, src: &OsString, duration_sec: f64, out: &Path) -> bool {
     if !out.is_file() {
+        let boost = wave_boost_db(peak_db(tools, src));
         let args: Vec<OsString> = vec![
-            "-i".into(), src.clone(), "-filter_complex".into(),
-            "[0:a:0]aformat=channel_layouts=mono,showwavespic=s=1200x72:colors=0x5fd4c4[wave]".into(),
+            "-i".into(), src.clone(), "-filter_complex".into(), wave_filter(wave_width(duration_sec), boost).into(),
             "-map".into(), "[wave]".into(), "-frames:v".into(), "1".into(), out.as_os_str().to_owned(),
         ];
         run_quiet(tools, &args);
+    }
+    if let Some(name) = out.file_name().map(|n| n.to_string_lossy().to_string()) {
+        let _ = std::fs::remove_file(out.with_file_name(name.replace(WAVE_SUFFIX, "_wave.png")));
     }
     out.is_file()
 }
@@ -406,8 +466,8 @@ pub fn make_thumbnails(tools: &FfmpegTools, info: &mut MediaInfo, cache: &Path) 
             info.thumb_path = thumb.is_file().then(|| thumb.to_string_lossy().to_string());
             info.strip_path = strip.is_file().then(|| strip.to_string_lossy().to_string());
             if info.has_audio {
-                let wave = dir.join(format!("{key}_wave.png"));
-                info.wave_path = waveform(tools, &src, &wave).then(|| wave.to_string_lossy().to_string());
+                let wave = dir.join(format!("{key}{WAVE_SUFFIX}"));
+                info.wave_path = waveform(tools, &src, info.duration_sec, &wave).then(|| wave.to_string_lossy().to_string());
             }
         }
         "image" => {
@@ -420,8 +480,8 @@ pub fn make_thumbnails(tools: &FfmpegTools, info: &mut MediaInfo, cache: &Path) 
             info.strip_path = info.thumb_path.clone();
         }
         "audio" => {
-            let wave = dir.join(format!("{key}_wave.png"));
-            info.strip_path = waveform(tools, &src, &wave).then(|| wave.to_string_lossy().to_string());
+            let wave = dir.join(format!("{key}{WAVE_SUFFIX}"));
+            info.strip_path = waveform(tools, &src, info.duration_sec, &wave).then(|| wave.to_string_lossy().to_string());
             info.wave_path = info.strip_path.clone();
         }
         _ => {}
@@ -803,5 +863,28 @@ mod tests {
         assert!(is_current_proxy(&proxy_path(&v, cache)));
         assert!(is_current_proxy(&proxy_path(&a, cache)));
         assert!(!is_current_proxy(&legacy_proxy_path(&v, cache)), "the old 540p copies are rebuilt");
+    }
+
+    #[test]
+    fn waveforms_fill_their_height_and_keep_detail() {
+        // Quiet game footage (loudest moment −12.4 dB) is raised so that moment reaches the top.
+        let log = "[Parsed_volumedetect_0 @ 0000] mean_volume: -37.8 dB\n[Parsed_volumedetect_0 @ 0000] max_volume: -12.4 dB\n";
+        assert_eq!(parse_max_volume(log), Some(-12.4));
+        assert_eq!(wave_boost_db(Some(-12.4)), 12.4);
+        // Never lowered, never boosted past 40 dB (near-silence stays flat), unknown = as recorded.
+        assert_eq!(wave_boost_db(Some(0.0)), 0.0);
+        assert_eq!(wave_boost_db(Some(-91.0)), 40.0);
+        assert_eq!(wave_boost_db(parse_max_volume("no stats here")), 0.0);
+        // Peaks, full strength, bars from the bottom.
+        let f = wave_filter(2000, 12.4);
+        assert!(f.contains("volume=12.4dB") && f.contains("s=2000x144") && f.contains("filter=peak") && f.contains("draw=full") && f.contains("crop=iw:ih/2:0:0"), "{f}");
+        // 40 columns a second (7.5 minutes of sound: 16000, the most), at least 1200.
+        assert_eq!(wave_width(3.0), 1200);
+        assert_eq!(wave_width(100.0), 4000);
+        assert_eq!(wave_width(454.0), 16000);
+        assert_eq!(wave_width(f64::NAN), 1200);
+        // Pictures drawn by older versions are redrawn.
+        assert!(is_current_wave(Path::new("C:/cache/thumbs/0123_wave_v2.png")));
+        assert!(!is_current_wave(Path::new("C:/cache/thumbs/0123_wave.png")));
     }
 }
