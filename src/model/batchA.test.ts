@@ -284,7 +284,7 @@ describe('project file v3', () => {
     const text = serializeProject(doc, null);
     const back = parseProject(text).doc;
     expect(serializeProject(back, null).replace(/"savedAt": "[^"]+"/, '')).toBe(text.replace(/"savedAt": "[^"]+"/, ''));
-    expect(PROJECT_FILE_VERSION).toBe(4);
+    expect(PROJECT_FILE_VERSION).toBe(5);
     // A version-2 file (no batch A fields) opens with everything off.
     const v2 = JSON.parse(text);
     v2.version = 2;

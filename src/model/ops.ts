@@ -13,17 +13,20 @@ import {
   shiftKeyframes,
   upsertKeyframe,
 } from './keyframes';
+import { animPreset, DEFAULT_ANIM_SEC, NO_ANIMATIONS } from './animations';
 import { adjustRange, DEFAULT_KEY_COLOR, filterById, NEUTRAL_ADJUST } from './look';
 import { isTick } from './ticks';
 import {
   EditError,
   type AdjustmentItem,
+  type AnimSlot,
   type Asset,
   type AssetKind,
   type CaptionCue,
   type CaptionStyle,
   type ChromaKey,
   type Clip,
+  type ClipAnimations,
   type ClipCanvas,
   type ClipFilter,
   type ClipLut,
@@ -114,6 +117,7 @@ export function clipDefaults(): Omit<Clip, 'id' | 'trackId' | 'assetId' | 'start
     chromaKey: null,
     mask: null,
     canvas: { ...DEFAULT_CANVAS },
+    anim: NO_ANIMATIONS(),
   };
 }
 
@@ -552,11 +556,13 @@ export function splitClip(doc: ProjectDoc, clipId: string, at: Ticks): { doc: Pr
   // The left part keeps the source end it starts from; the right part keeps the end it finishes on.
   const leftKeep = clip.reversed ? 'out' : 'in';
   const rightKeep = clip.reversed ? 'in' : 'out';
-  const left = clampFades({ ...withLength(clip, offset, leftKeep), fadeOutTicks: 0, videoFadeOutTicks: 0 });
+  // The In animation (and a combo) stays with the left part, the Out animation goes to the right.
+  const left = clampFades({ ...withLength(clip, offset, leftKeep), fadeOutTicks: 0, videoFadeOutTicks: 0, anim: { ...clip.anim, out: null } });
   const right = clampFades({
     ...withLength({ ...clip, id: newId('clip'), startTicks: at, transitionIn: null, keyframes: shiftKeyframes(clip.keyframes, -offset) }, total - offset, rightKeep),
     fadeInTicks: 0,
     videoFadeInTicks: 0,
+    anim: { in: null, out: clip.anim.out, combo: null },
   });
   const next = { ...doc, clips: [...doc.clips.map((c) => (c.id === clip.id ? left : c)), right] };
   return { doc: finalize(next, [clip.trackId]), rightId: right.id };
@@ -1179,6 +1185,44 @@ export function deleteAdjustments(doc: ProjectDoc, ids: readonly string[]): Proj
   const set = new Set(ids);
   if (!doc.adjustments.some((a) => set.has(a.id))) return doc;
   return finalize({ ...doc, adjustments: doc.adjustments.filter((a) => !set.has(a.id)) });
+}
+
+// ───────────────────────────── animations ─────────────────────────────
+
+/**
+ * Set or clear (null) a clip's In, Out or Combo animation. A combo replaces In and Out, and an In or
+ * Out replaces a combo (CapCut's rule). Lengths stay within the clip, and In + Out never overlap:
+ * the other one shortens (or goes when no room is left). Without a length, a changed preset keeps
+ * the current length; a new one gets half a second (combos: their own default).
+ */
+export function setClipAnimation(doc: ProjectDoc, clipId: string, slot: AnimSlot, anim: { kind: string; durationTicks?: Ticks } | null): ProjectDoc {
+  const clip = getClip(doc, clipId);
+  if (clipTrackKind(doc, clip) !== 'video' || clip.audioOnly) throw new EditError('Animations work on video and image clips.');
+  const dur = clipDuration(clip);
+  const next: ClipAnimations = { ...clip.anim };
+  if (!anim) {
+    if (!clip.anim[slot]) return doc;
+    next[slot] = null;
+  } else {
+    const preset = animPreset(anim.kind);
+    if (!preset || preset.slot !== slot) throw new EditError('Unknown animation.');
+    const fps = doc.project.fps;
+    const fallback = slot === 'combo' ? (preset.defaultSec === 'clip' ? dur : Math.round((preset.defaultSec ?? 2) * fps)) : Math.round(DEFAULT_ANIM_SEC * fps);
+    const d = anim.durationTicks ?? clip.anim[slot]?.durationTicks ?? fallback;
+    if (!isTick(d) || d < 1) throw new EditError('An animation must be at least one frame long.');
+    next[slot] = { kind: anim.kind, durationTicks: Math.min(d, dur) };
+    if (slot === 'combo') {
+      next.in = null;
+      next.out = null;
+    } else {
+      next.combo = null;
+      const other = slot === 'in' ? 'out' : 'in';
+      const o = next[other];
+      const room = dur - next[slot]!.durationTicks;
+      if (o && o.durationTicks > room) next[other] = room >= 1 ? { ...o, durationTicks: room } : null;
+    }
+  }
+  return finalize(replaceClips(doc, [{ ...clip, anim: next }]), [clip.trackId]);
 }
 
 // ───────────────────────────── speed, reverse, freeze ─────────────────────────────

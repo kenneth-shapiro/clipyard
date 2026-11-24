@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState, type PointerEvent as RPointerEvent, type ReactNode, type WheelEvent as RWheelEvent } from 'react';
+import { animWindows } from '../model/animations';
 import { filterById, isNeutralAdjust } from '../model/look';
 import * as ops from '../model/ops';
 import { formatTimecode } from '../model/ticks';
@@ -586,10 +587,17 @@ function ClipItem({
   if (clip.lut || !isNeutralAdjust(clip.color)) badges.push({ text: 'Adj', title: clip.lut ? `Colour: ${clip.lut.name}` : 'Colour adjustments' });
   if (clip.canvas.kind !== 'none') badges.push({ text: clip.canvas.kind === 'blur' ? 'Blur bg' : 'Canvas', title: clip.canvas.kind === 'blur' ? 'Blurred canvas fill' : 'Colour canvas fill' });
   const kfTimes = ops.keyframeTimes(clip);
+  // In / Out / Combo animations, CapCut-style: a band over the part of the clip they play in.
+  const animBands = animWindows(clip.anim, dur).map((a) => ({
+    slot: a.slot,
+    len: a.len,
+    title: `${a.slot === 'combo' ? 'Combo' : a.slot === 'in' ? 'In' : 'Out'} animation: ${a.preset.name} · ${formatTimecode(a.len, fps)}`,
+  }));
   const described = [
     `${asset.name}, ${clip.audioOnly ? 'detached sound' : isFreeze ? 'freeze frame' : `${asset.kind} clip`} from ${formatTimecode(start, fps)} for ${formatTimecode(dur, fps)}`,
     offline && 'media offline',
     clip.transitionIn && `${transitionName.toLowerCase()} in`,
+    ...animBands.map((b) => b.title.split(' · ')[0].toLowerCase()),
     !isFreeze && clip.speed !== 1 && `speed ${clip.speed}×`,
     clip.reversed && 'reversed',
     clip.audioDetached && 'sound detached',
@@ -624,6 +632,9 @@ function ClipItem({
             ))}
           </span>
         )}
+        {animBands.map((b) => (
+          <span key={b.slot} className={`anim-band ${b.slot}`} style={{ width: Math.min(w, b.len * pxPerTick) }} title={b.title} aria-hidden="true" />
+        ))}
         {offline && <span className="offline-tag">Offline</span>}
       </button>
       {hasVolume && <VolumeLine clip={clip} asset={asset} kind={viewKind === 'audio' ? 'audio' : 'video'} w={w} pxPerTick={pxPerTick} dim={!audible} offline={offline} />}

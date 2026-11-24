@@ -171,13 +171,23 @@ describe('timeline edits', () => {
     const ab = comp.audio.find((l) => l.clipId === b.clipId)!;
     expect([aa.endTicks, aa.fadeOutTicks, ab.startTicks, ab.fadeInTicks]).toEqual([55, 10, 45, 10]);
     expect(ab.srcStartSec).toBeCloseTo(5 / 30, 9);
-    // Repeated frames hold the edge frame mid-way, and the layer counts as a still there.
+    // Repeated frames hold the edge frame (a quarter of a frame in), and the layer counts as a still there.
     const x = buildComposition(ops.setTransition(ops.setClipSource(doc, b.clipId, 2, 52), b.clipId, 10));
     const lx = x.video.find((l) => l.clipId === b.clipId)!;
     expect([lx.holdInTicks, lx.srcStartSec]).toEqual([3, 0]);
     expect([isFrozenAt(lx, 45), isFrozenAt(lx, 47), isFrozenAt(lx, 48)]).toEqual([true, true, false]);
-    expect(sourceTimeSec(lx, 45, 30)).toBeCloseTo(0.5 / 30, 9);
+    expect(sourceTimeSec(lx, 45, 30)).toBeCloseTo(0.25 / 30, 9);
     expect(sourceTimeSec(lx, 48, 30)).toBeCloseTo(0, 9);
+    // At 2× a timeline frame spans two media frames: the repeated last frame is the one the last
+    // played timeline frame shows (media frame 2 × 29), held a quarter of a frame in.
+    const two = docWithAssets(2, { durationSec: 2 });
+    const fa = ops.addClip(two.doc, two.assets[0].id);
+    const fb = ops.addClip(fa.doc, two.assets[1].id);
+    const fast = ops.setTransition(ops.setSpeed(fb.doc, fa.clipId, 2), fb.clipId, 10);
+    const lf = buildComposition(fast).video.find((l) => l.clipId === fa.clipId)!;
+    expect([lf.startTicks, lf.endTicks, lf.holdOutTicks]).toEqual([0, 35, 5]);
+    expect(sourceTimeSec(lf, 34, 30)).toBeCloseTo((2 * 29 + 0.25) / 30, 9);
+    expect(sourceTimeSec(lf, 29, 30)).toBeCloseTo((2 * 29) / 30, 9);
   });
 
   it('limits a transition so each half fits its clip', () => {

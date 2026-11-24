@@ -7,6 +7,7 @@
  * same numbers as the FFmpeg filters the Rust side builds from the plan (`fade`, `overlay`
  * expressions, `crop` expressions, `afade`), including FFmpeg's integer rounding.
  */
+import { animatedKeyframes } from './animations';
 import { keyframeRange, keyframeValue, shiftKeyframes } from './keyframes';
 import {
   clarityAmount,
@@ -381,8 +382,10 @@ export function buildComposition(doc: ProjectDoc, opts: CompositionOptions = {})
       const holdOut = Math.max(0, outHalf - handles.post);
       const timing = mediaTiming(c, asset, fps);
       const srcStartSec = asset.kind === 'video' && timing.rate > 0 ? Math.max(0, timing.srcStartSec - ((inHalf - holdIn) * timing.rate) / fps) : timing.srcStartSec;
-      // Keyframe times count from the layer start.
-      const motion = motionOf(inHalf ? { ...c, keyframes: shiftKeyframes(c.keyframes, inHalf) } : c, crop, W, H);
+      // Preset animations become keyframes (merged with the clip's own); times count from the layer start.
+      const box = rotatedRect(placed, c.transform.rotation);
+      const keyframes = animatedKeyframes(c, clipDuration(c), { boxW: box.w / W, boxH: box.h / H });
+      const motion = motionOf({ ...c, keyframes: inHalf ? shiftKeyframes(keyframes, inHalf) : keyframes }, crop, W, H);
       const common = {
         assetId: asset.id,
         trackId: track.id,
@@ -735,16 +738,17 @@ export function audioGain(l: AudioLayer, f: number): number {
 type Timed = { startTicks: Ticks; endTicks: Ticks; srcStartSec: number; rate: number; holdInTicks?: Ticks; holdOutTicks?: Ticks };
 
 /**
- * Media time (seconds) a layer shows at project frame `f`. Through repeated edge frames it stays
- * mid-way into the first or last frame (mid-frame avoids boundary ambiguity).
+ * Media time (seconds) a layer shows at project frame `f`. Through repeated edge frames it holds the
+ * frame the export repeats — the first or the last one it plays — a quarter of a frame in, so a seek
+ * can't land on the neighbouring frame (at 2× a timeline frame spans two media frames).
  */
 export function sourceTimeSec(l: Timed, f: number, fps: number): number {
   const holdIn = l.holdInTicks ?? 0;
   const holdOut = l.holdOutTicks ?? 0;
-  let k = f - l.startTicks - holdIn;
+  const k = f - l.startTicks - holdIn;
   const played = l.endTicks - l.startTicks - holdIn - holdOut;
-  if (holdIn > 0 && k < 0) k = 0.5;
-  else if (holdOut > 0 && k >= played) k = played - 0.5;
+  if (holdIn > 0 && k < 0) return l.srcStartSec + 0.25 / fps;
+  if (holdOut > 0 && k >= played) return l.srcStartSec + ((played - 1) * l.rate + 0.25) / fps;
   return l.srcStartSec + (k * l.rate) / fps;
 }
 

@@ -458,6 +458,61 @@ async function main() {
     const rotated = await app.evaluate(`${C} const r = clip('${ids.m}').transform.rotation; A.apply('r0', d => c.ops.updateClip(d, '${ids.m}', { transform: { rotation: 0 } })); return r;`);
     log('Canvas: moving near the centre snaps to it (Alt turns snapping off); the round handle rotates', snapped.x === 0.5 && snapped.y === 0.5 && free.x > 0.5 && Math.abs(rotated) > 10, { snapped, free: free.x, rotated });
 
+    // ── Animation tab (CapCut's In / Out / Combo): galleries, moving previews, duration, timeline bands.
+    const an = await app.evaluate(`${C}
+      A.select({ kind: 'clip', id: '${ids.m}' }); await wait(300);
+      await tab('.insp-tabs', 'Animation');
+      const tabs = qa('.insp-tabs [role=tab]').map(t => t.textContent);
+      const subs = qa('.anim-panel').length ? qa('.sub-tabs [role=tab]').map(t => t.textContent) : [];
+      const inTiles = qa('.anim-gallery .tile').length;
+      byLabel('Use Slide from left').focus(); await wait(200);
+      const moving = q('[data-anim="in-slide-left"] .anim-stage').getAnimations().length;
+      byLabel('Use Slide from left').click(); await wait(250);
+      await tab('.sub-tabs', 'Out');
+      byLabel('Use Fade out').click(); await wait(250);
+      await type(byLabel('Duration value'), '0.8');
+      const afterOut = { ...clip('${ids.m}').anim };
+      const bands = qa('[data-clip="${ids.m}"] .anim-band').map(b => ({ cls: b.className, w: Math.round(b.getBoundingClientRect().width) }));
+      const clipW = Math.round(q('[data-clip="${ids.m}"]').getBoundingClientRect().width);
+      await tab('.sub-tabs', 'Combo');
+      byLabel('Use Sway').click(); await wait(250);
+      const combo = { ...clip('${ids.m}').anim };
+      A.undo(); await wait(200);
+      const undone = { ...clip('${ids.m}').anim };
+      await tab('.sub-tabs', 'In');
+      return { tabs, subs, inTiles, moving, afterOut, bands, clipW, combo, undone };`);
+    log(
+      'Animation tab: In / Out / Combo galleries; tiles move on hover; choosing one sets it',
+      JSON.stringify(an.tabs) === JSON.stringify(['Video', 'Audio', 'Speed', 'Animation', 'Adjust']) &&
+        JSON.stringify(an.subs) === JSON.stringify(['In', 'Out', 'Combo']) &&
+        an.inTiles === 14 &&
+        an.moving === 1 &&
+        an.afterOut.in?.kind === 'in-slide-left' &&
+        an.afterOut.in?.durationTicks === 15 &&
+        an.afterOut.out?.kind === 'out-fade' &&
+        an.afterOut.out?.durationTicks === 24,
+      an,
+    );
+    log(
+      'Animation lengths show on the clip; a combo replaces In and Out, and Undo brings them back',
+      an.bands.length === 2 &&
+        an.bands.some((b) => /in/.test(b.cls) && Math.abs(b.w - (an.clipW * 15) / 90) <= 2) &&
+        an.bands.some((b) => /out/.test(b.cls) && Math.abs(b.w - (an.clipW * 24) / 90) <= 2) &&
+        an.combo.combo?.kind === 'combo-sway' &&
+        !an.combo.in &&
+        !an.combo.out &&
+        an.undone.in?.kind === 'in-slide-left' &&
+        an.undone.out?.kind === 'out-fade',
+      { bands: an.bands, clipW: an.clipW, combo: an.combo, undone: an.undone },
+    );
+    await app.shot('panels-animation');
+    // For the pixel comparison: meadow keeps its slide-in (not the fade-out, so the push stays
+    // visible); harbor spins out before its dip into pulse.
+    await app.evaluate(`${C}
+      A.apply('no fade', d => c.ops.setClipAnimation(d, '${ids.m}', 'out', null));
+      A.apply('spin', d => c.ops.setClipAnimation(d, '${ids.h}', 'out', { kind: 'out-spin', durationTicks: 20 }));
+      await tab('.insp-tabs', 'Video'); return true;`);
+
     // ── Looks for the pixel comparison: canvas colour, the new sliders, adjustment layers.
     await app.evaluate(`${C}
       A.apply('canvas', d => c.ops.updateClip(d, '${ids.m}', { canvas: { kind: 'color', color: '#2040ff' } }));
@@ -515,7 +570,9 @@ async function main() {
       const st = (id) => clip(id).startTicks;
       const grey = D().adjustments.find(a => a.name === 'Grey');
       return [
+        { name: 'slide-in animation over a colour canvas', f: 7 },
         { name: 'colour canvas behind a scaled clip, Retro filter, Golden Hour layer', f: 40 },
+        { name: 'spin-out animation', f: st('${ids.h}') + 78 },
         { name: 'Noir filter + whites/blacks/brilliance/fade/sharpen/clarity + lightening vignette', f: st('${ids.h}') + 40 },
         { name: 'push in from a repeated first frame, under the Golden Hour layer', f: st('${ids.h}') - 2 },
         { name: 'push, outgoing clip playing past its cut', f: st('${ids.h}') + 4 },

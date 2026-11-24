@@ -205,7 +205,7 @@ async function main() {
     log('Eyedropper picks the green-screen colour from the preview', key.picking && key.ok && !key.after && kr < 30 && kg > 150 && kg < 200 && kb > 40 && kb < 90, key);
 
     // Inspector: tabs and keyframe diamonds.
-    // Tabs follow CapCut: Video (Basic / Remove BG / Mask), Audio, Speed, Adjust.
+    // Tabs follow CapCut: Video (Basic / Remove BG / Mask), Audio, Speed, Animation, Adjust.
     const tab = (sel, name) => `[...document.querySelectorAll('${sel} [role=tab]')].find(b => b.textContent === '${name}').click(); await new Promise(r => setTimeout(r, 300));`;
     const ui = await app.evaluate(`${C}
       A.select({ kind: 'clip', id: '${ids.a}' });
@@ -220,8 +220,8 @@ async function main() {
       const bar = !!document.querySelector('.kf-bar');
       return { tabs, subs, diamonds, filled, nav, bar };`);
     log(
-      'Inspector shows Video / Audio / Speed / Adjust tabs, Basic / Remove BG / Mask, and ◀◆▶ keyframe controls',
-      JSON.stringify(ui.tabs) === JSON.stringify(['Video', 'Audio', 'Speed', 'Adjust']) && JSON.stringify(ui.subs) === JSON.stringify(['Basic', 'Remove BG', 'Mask']) && ui.diamonds === 4 && ui.filled === 4 && ui.nav === 8 && ui.bar,
+      'Inspector shows Video / Audio / Speed / Animation / Adjust tabs, Basic / Remove BG / Mask, and ◀◆▶ keyframe controls',
+      JSON.stringify(ui.tabs) === JSON.stringify(['Video', 'Audio', 'Speed', 'Animation', 'Adjust']) && JSON.stringify(ui.subs) === JSON.stringify(['Basic', 'Remove BG', 'Mask']) && ui.diamonds === 4 && ui.filled === 4 && ui.nav === 8 && ui.bar,
       ui,
     );
     await app.shot('batchA-video-tab');

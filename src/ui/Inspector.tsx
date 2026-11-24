@@ -60,6 +60,7 @@ import {
   usePausedFrame,
   type VariantKind,
 } from '../state/store';
+import { AnimationTab } from './AnimationTab';
 import { AspectPicker } from './AspectPicker';
 import { fromDb, toDb } from './volume';
 import { ColorField, NumberField, RotationDial, Segmented, SliderField, TimecodeInput, Toggle } from './fields';
@@ -241,7 +242,7 @@ const DIRECTION_OPTIONS: Array<{ value: TransitionDirection; label: string; titl
 ];
 
 
-type ClipTab = 'video' | 'audio' | 'speed' | 'adjust';
+type ClipTab = 'video' | 'audio' | 'speed' | 'animation' | 'adjust';
 type VideoSub = 'basic' | 'removebg' | 'mask';
 let lastTab: ClipTab = 'video';
 let lastSub: VideoSub = 'basic';
@@ -319,11 +320,12 @@ function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
   const isVisual = asset.kind !== 'audio' && !clip.audioOnly;
   const hasSound = asset.hasAudio && !isFreeze;
   const hasSpeed = !isFreeze && asset.kind !== 'image';
-  // CapCut's order: Video, Audio, Speed, Adjust.
+  // CapCut's order: Video, Audio, Speed, Animation, Adjust.
   const tabs: Array<{ id: ClipTab; label: string }> = [
     ...(isVisual ? [{ id: 'video' as const, label: 'Video' }] : []),
     ...(hasSound || !isVisual ? [{ id: 'audio' as const, label: 'Audio' }] : []),
     ...(hasSpeed ? [{ id: 'speed' as const, label: 'Speed' }] : []),
+    ...(isVisual ? [{ id: 'animation' as const, label: 'Animation' }] : []),
     ...(isVisual ? [{ id: 'adjust' as const, label: 'Adjust' }] : []),
   ];
   const [tab, setTab] = useState<ClipTab>(lastTab);
@@ -397,6 +399,7 @@ function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
         {active === 'video' && <VideoTab doc={doc} clip={clip} />}
         {active === 'audio' && <AudioTab doc={doc} clip={clip} />}
         {active === 'speed' && <SpeedTab clip={clip} />}
+        {active === 'animation' && <AnimationTab clip={clip} fps={doc.project.fps} />}
         {active === 'adjust' && <AdjustTab clip={clip} />}
       </div>
     </div>

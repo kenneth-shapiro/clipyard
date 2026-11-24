@@ -190,8 +190,9 @@ async function main() {
 
     // ── Export through the app and check it independently.
     const ex = await app.evaluate(`${C}
-      // Software encoder: the pixel comparison below should measure rendering, not GPU encoder quality.
-      const job = await A.startExport(${JSON.stringify(outPath)}, { quality: 'draft', encoder: 'software' });
+      // Software encoder at standard quality: the pixel comparison below should measure rendering, not
+      // the encoder (the meadow clip's first frames are noise-like, which draft quality smears).
+      const job = await A.startExport(${JSON.stringify(outPath)}, { quality: 'standard', encoder: 'software' });
       return { state: job && job.state, v: job && job.verification, frames: D().project.durationTicks, fps: D().project.fps, note: S().export.note, warnings: S().export.outcome && S().export.outcome.warnings, aDur: c.ops.clipDuration(clip('${ids.a}')) };`);
     const v = ex.v ?? {};
     log('Export with every Tier 1 feature succeeds', ex.state === 'succeeded' && existsSync(outPath), ex.note ?? `${v.sizeBytes} bytes, warnings: ${(ex.warnings ?? []).length}`);
@@ -243,12 +244,15 @@ async function main() {
         const cx = cv.getContext('2d'); cx.imageSmoothingQuality = 'high'; cx.drawImage(img, 0, 0, w, h);
         const exp = cx.getImageData(0, 0, w, h).data;
         let sum = 0, big = 0;
+        // Also per eighth of the width, to tell a misplaced edge (one column) from busy content (spread out).
+        const cols = new Array(8).fill(0);
         for (let i = 0; i < prev.length; i += 4) {
           const d = (Math.abs(prev[i] - exp[i]) + Math.abs(prev[i + 1] - exp[i + 1]) + Math.abs(prev[i + 2] - exp[i + 2])) / 3;
           sum += d; if (d > 48) big++;
+          cols[Math.min(7, Math.floor((((i / 4) % w) * 8) / w))] += d;
         }
-        return { meanDiff: sum / (prev.length / 4), farOffPct: (100 * big) / (prev.length / 4), w, h };`);
-      log(`Preview matches export: ${p.name} (frame ${p.f})`, diff.meanDiff < 8 && diff.farOffPct < 3, { meanDiff: +diff.meanDiff.toFixed(2), farOffPct: +diff.farOffPct.toFixed(2), size: `${diff.w}×${diff.h}` });
+        return { meanDiff: sum / (prev.length / 4), farOffPct: (100 * big) / (prev.length / 4), w, h, cols: cols.map((s) => +(s / ((w / 8) * h)).toFixed(1)) };`);
+      log(`Preview matches export: ${p.name} (frame ${p.f})`, diff.meanDiff < 8 && diff.farOffPct < 3, { meanDiff: +diff.meanDiff.toFixed(2), farOffPct: +diff.farOffPct.toFixed(2), size: `${diff.w}×${diff.h}`, byColumn: diff.cols });
     }
   } finally {
     await app.close();

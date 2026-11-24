@@ -9,10 +9,12 @@
  *   3 — keyframes, colour adjustments, LUTs, chroma key, masks, blurred backgrounds; more canvas shapes.
  *   4 — transitions play across the cut instead of overlapping their clips (old overlaps become
  *       cuts at their middle; nothing looks different).
+ *   5 — preset clip animations (In / Out / Combo).
  * To change the format: bump PROJECT_FILE_VERSION and add a step to MIGRATIONS that upgrades
  * the previous version's raw JSON in place.
  */
 import { z } from 'zod';
+import { animPreset, NO_ANIMATIONS } from './animations';
 import { emptyKeyframes, KEYFRAME_PROPS, MAX_KEYFRAME_OFFSET, MAX_KEYFRAMES } from './keyframes';
 import { filterById, NEUTRAL_ADJUST } from './look';
 import {
@@ -35,10 +37,10 @@ import {
   trackKindFor,
 } from './ops';
 import { durationSecToTicks, SUPPORTED_FPS } from './ticks';
-import type { KeyframeProp, ProjectDoc } from './types';
+import type { AnimSlot, KeyframeProp, ProjectDoc } from './types';
 
 export const PROJECT_FILE_FORMAT = 'clipyard.project';
-export const PROJECT_FILE_VERSION = 4;
+export const PROJECT_FILE_VERSION = 5;
 export const PROJECT_FILE_EXTENSION = 'clipyard';
 export const MAX_PROJECT_BYTES = 50 * 1024 * 1024;
 
@@ -122,6 +124,14 @@ const MIGRATIONS: Record<number, (raw: RawFile) => RawFile> = {
       doc.clips = clips;
     }
     return { ...raw, version: 4, doc };
+  },
+  // 4 → 5: clips gain preset animations (none).
+  4: (raw) => {
+    const doc = isRecord(raw.doc) ? { ...raw.doc } : raw.doc;
+    if (isRecord(doc) && Array.isArray(doc.clips)) {
+      doc.clips = doc.clips.map((c: unknown) => (isRecord(c) ? { ...c, anim: NO_ANIMATIONS() } : c));
+    }
+    return { ...raw, version: 5, doc };
   },
 };
 
@@ -250,6 +260,15 @@ const FilterSchema = z
   .nullable();
 const LutSchema = z.object({ path: path.min(1), name: z.string().min(1).max(120), intensity: frac(0, 1) }).nullable();
 
+/** One animation slot: a known preset for that slot, at least a frame long. */
+const animSchema = (slot: AnimSlot) =>
+  z
+    .object({
+      kind: z.string().refine((k) => animPreset(k)?.slot === slot, `unknown ${slot} animation`),
+      durationTicks: tick.min(1),
+    })
+    .nullable();
+
 const ClipSchema = z.object({
   id,
   trackId: id,
@@ -309,6 +328,7 @@ const ClipSchema = z.object({
     })
     .nullable(),
   canvas: z.object({ kind: z.enum(['none', 'color', 'blur']), color: hex, blur: z.union([z.literal(1), z.literal(2), z.literal(3)]) }),
+  anim: z.object({ in: animSchema('in'), out: animSchema('out'), combo: animSchema('combo') }),
 });
 
 const AdjustmentSchema = z.object({

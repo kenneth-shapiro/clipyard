@@ -271,6 +271,24 @@ export interface Clip {
   chromaKey: ChromaKey | null;
   mask: Mask | null;
   canvas: ClipCanvas;
+  /** Preset animations (CapCut's Animation tab): in at the start, out at the end, or a combo. */
+  anim: ClipAnimations;
+}
+
+/** Where a preset animation plays: `in` at the clip start, `out` at its end, `combo` from the start. */
+export type AnimSlot = 'in' | 'out' | 'combo';
+
+export interface ClipAnim {
+  /** Preset id (see `animations.ts`). */
+  kind: string;
+  durationTicks: Ticks;
+}
+
+/** A clip has an in and/or an out animation, or a combo instead of both. */
+export interface ClipAnimations {
+  in: ClipAnim | null;
+  out: ClipAnim | null;
+  combo: ClipAnim | null;
 }
 
 export type TextAlign = 'left' | 'center' | 'right';

@@ -2159,6 +2159,79 @@ code {
   border-color: var(--accent);
   color: var(--accent);
 }
+/* Animation tab: a small picture that moves like the preset (on hover). */
+.anim-gallery {
+  grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+  margin: 8px 0 10px;
+}
+.anim-thumb {
+  aspect-ratio: 1;
+  background: radial-gradient(circle at 50% 35%, #2a2f3a, #15171c 75%);
+}
+.anim-stage {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+.anim-pic {
+  width: 56%;
+  height: 40%;
+  border-radius: 4px;
+  background: linear-gradient(135deg, var(--accent), #e8734a 55%, var(--violet));
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+.anim-none {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 22px;
+  color: var(--text-3);
+}
+/* Timeline: how long a clip's In / Out / Combo animation runs. */
+.anim-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: rgba(255, 255, 255, 0.14);
+  border-bottom: 2px solid rgba(255, 255, 255, 0.75);
+}
+.anim-band.in {
+  left: 0;
+  border-right: 1px solid rgba(255, 255, 255, 0.5);
+}
+.anim-band.out {
+  right: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.5);
+}
+.anim-band.combo {
+  left: 0;
+  background: rgba(167, 139, 250, 0.16);
+  border-bottom-color: var(--violet);
+}
+.anim-band::after {
+  position: absolute;
+  bottom: 1px;
+  font-size: 9px;
+  line-height: 1;
+  color: #fff;
+  text-shadow: 0 1px 2px #000;
+}
+.anim-band.in::after {
+  content: '▸';
+  right: 2px;
+}
+.anim-band.out::after {
+  content: '▸';
+  left: 2px;
+}
+.anim-band.combo::after {
+  content: '∿';
+  right: 3px;
+}
 /* A transition that repeats edge frames (not enough footage past the cut). */
 .dup-note {
   color: var(--focus);
@@ -2666,9 +2739,11 @@ kbd {
   z-index: 2;
 }
 .insp-tabs button {
-  flex: 1;
+  /* Five tabs (Video, Audio, Speed, Animation, Adjust): share the width by label length. */
+  flex: 1 1 auto;
   min-width: 0;
   height: 28px;
+  padding: 0 5px;
   border: 0;
   border-radius: 6px;
   background: transparent;

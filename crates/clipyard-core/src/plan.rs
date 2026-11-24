@@ -401,8 +401,9 @@ fn valid_motion(m: &Motion) -> bool {
         && finite_in(b.scale, 0.05, 10.0)
         && finite_in(b.rotation, -360.0, 360.0)
         && finite_in(b.opacity, 0.0, 1.0)
-        && track(&m.x, -1.0, 2.0)
-        && track(&m.y, -1.0, 2.0)
+        // Animated positions may go well off the canvas (slide-in animations start fully outside it).
+        && track(&m.x, -10.0, 11.0)
+        && track(&m.y, -10.0, 11.0)
         && track(&m.scale, 0.05, 10.0)
         && track(&m.rotation, -3600.0, 3600.0)
         && track(&m.opacity, 0.0, 1.0)
