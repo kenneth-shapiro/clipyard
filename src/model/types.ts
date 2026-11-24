@@ -57,7 +57,8 @@ export interface Asset {
   hasAudio: boolean;
   sourceFps: number | null;
   sizeBytes: number;
-  /** Low-resolution H.264 copy used only for preview. Export always reads `localPath`. */
+  /** H.264 copy the preview plays when it can't play the original (the picture copied untouched
+   *  when only the container blocks it, otherwise re-encoded at up to 1080p). Export always reads `localPath`. */
   proxyPath: string | null;
   thumbPath: string | null;
   /** Filmstrip (video) or waveform (audio) image for the timeline. */

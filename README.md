@@ -12,7 +12,7 @@ other video editor.
 
 | Area | Implemented |
 | --- | --- |
-| Import & setup | Video, audio and image import (dialog, drag-and-drop onto the window); probing of duration, size, codec, frame rate; SHA-256 fingerprint; poster thumbnails, filmstrips and waveforms; automatic **low-res H.264 preview copies** for >1080p or browser-unplayable footage (originals are never modified); projects in **9:16, 16:9, 1:1, 4:5, 3:4, 4:3, 21:9 and 2:1** at 720p, 1080p or 2K (1440p) and 24/25/30/60 fps |
+| Import & setup | Video, audio and image import (dialog, drag-and-drop onto the window); probing of duration, size, codec, frame rate; SHA-256 fingerprint; poster thumbnails, filmstrips and waveforms; automatic **preview copies** for footage the preview can't play directly: H.264 in MKV (OBS recordings) is copied into MP4 with the picture untouched, so the preview shows the original pixels; footage over 2560×1600 or in other formats is re-encoded with a 1080 short side; copies made by older versions (540p) are rebuilt when a project opens (originals are never modified); projects in **9:16, 16:9, 1:1, 4:5, 3:4, 4:3, 21:9 and 2:1** at 720p, 1080p or 2K (1440p) and 24/25/30/60 fps |
 | Timeline | Video, overlay and audio tracks; place clips (button, or drag from the bin); trim with handles or Q/W; exact source in/out entry; split at playhead; move/reorder (drag or Ctrl+←/→), move between tracks; delete, ripple delete, remove gaps; **copy, cut, paste at the playhead and duplicate** (clips and text); visible snapping to edit points and playhead; zoomable ruler; per-clip and per-track mute; undo/redo (200 steps, drags coalesce into one step). All timeline positions are integer frame ticks. |
 | Speed & time | **Speed 0.1×–10×** (keeps the original pitch by default, or lets it follow); later clips on the track move with the length change. **Reverse** (built from the original as a reversed copy in the background, with progress). **Freeze frame** at the playhead (3 s, adjustable). Source durations and timeline durations are shown side by side. |
 | Composition | Crop, position, scale, Fit/Fill; **opacity, rotation, mirror/flip, picture fade in/out**; canvas background; editable text overlays (size, colour, bold, alignment, backing box, timing). **Transitions** on any cut where clips touch: dissolve, dip to black, dip to white, slide, push and wipe (with direction and length, plus "apply to all cuts"); audio crossfades with them. Preview and export are both generated from the same `Composition` model, including FFmpeg's own pixel rounding. |
@@ -185,7 +185,7 @@ opacity, picture fade, +6 dB, noise reduction, normalisation, copy/paste), expor
 ffprobe and the flash/beep sync analysis, and compares preview frames with exported frames pixel by
 pixel. `scripts/app-screens.mjs` captures the UI at several window
 sizes with a keyboard-focus walk, and `scripts/app-parity.mjs` puts preview and exported frames side
-by side (see `docs/preview-vs-export-crossfade.png`). Results from the final run (23 of 23 checks
+by side (see `docs/preview-vs-export-crossfade.png`). Results from the final run (26 of 26 checks
 passing on the test build) on this machine (Windows 11, FFmpeg 9.0.2):
 
 | Check | Result |
@@ -205,7 +205,7 @@ passing on the test build) on this machine (Windows 11, FFmpeg 9.0.2):
 | Reload recovery | reloading the window mid-edit offers the unsaved edits back the same way |
 | Thumbnail cache cleared | reopening rebuilds every poster, filmstrip and waveform; they display, with no undo step and no unsaved-changes mark |
 | Release build | `npm run app:build` output has no `window.__clipyard`, reports no test hooks, and saves normally even with `CLIPYARD_SIMULATE_DISK_FULL=1` set |
-| Proxies | 1440p source gets a 540p preview copy with identical duration; original bytes unchanged |
+| Preview copies | 1440p H.264 MP4 plays directly; a 1440p60 H.264 MKV gets an MP4 copy whose decoded frames are identical to the source (the preview decodes 2560×1440 and matches the source frame); a portrait 4K clip gets a 1080×1920 copy; durations identical, original bytes unchanged; a project pointing at an old 540p copy rebuilds it at full size on open, deletes the old one and isn't marked unsaved |
 | Keyboard | frame step, ±1 s, Home, split (S), undo (Ctrl+Z), next edit (↓) |
 | Editing features (`app-editing.mjs`, 15 of 15 passing) | detach/re-attach sound; reversed copy built and used; freeze frame at the playhead; push, wipe and dip on the cuts; +6 dB, noise reduction and normalisation (measured −22.2 LUFS, set +8.2 dB); copy/paste/duplicate; the export of all of it has exact frames and durations, passes ffprobe, and keeps A/V in sync at 2× with detached sound (max 14 ms) |
 | Preview vs export, pixel by pixel | mid-push, rotated + mirrored + reversed, mid-wipe, freeze + dip and picture fade-out frames: mean difference 2.1–6.5 of 255, at most 0.7% of pixels noticeably different |

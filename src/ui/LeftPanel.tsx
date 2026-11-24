@@ -214,7 +214,7 @@ function AssetRow({ asset, status, fps, used }: { asset: Asset; status: AssetSta
               </button>
             </span>
           )}
-          {status?.proxy === 'ready' && <span className="badge ok" title="Preview uses a low-resolution copy; export uses the original.">Preview copy</span>}
+          {status?.proxy === 'ready' && <span className="badge ok" title="The preview plays a copy made for it; export always uses the original.">Preview copy</span>}
           {status?.proxy === 'failed' && (
             <span className="badge danger" title={status.proxyError ?? ''}>
               Preview copy failed{' '}

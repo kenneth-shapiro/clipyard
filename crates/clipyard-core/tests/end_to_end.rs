@@ -254,23 +254,52 @@ fn end_to_end_acceptance() {
         assert_eq!(std::fs::read(&proj).unwrap(), b"v1");
     }
 
-    // ── Proxy for large footage leaves the original untouched.
-    let big = dir.join("big-1440p.mp4");
-    let ok = ffmpeg::command(&tools.ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=2560x1440:r=30:d=2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
-        .arg(&big)
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok);
-    let before = std::fs::read(&big).unwrap();
-    let big_info = media::probe(&tools, &big).unwrap();
-    assert!(big_info.needs_proxy, "1440p footage needs a preview copy");
-    let proxy = media::make_proxy(&tools, &big_info, &cache, &AtomicBool::new(false), |_| {}).unwrap();
-    let pinfo = media::probe(&tools, &proxy).unwrap();
-    assert_eq!(pinfo.height, 540);
-    assert!((pinfo.duration_sec - big_info.duration_sec).abs() < 0.05, "proxy keeps timing");
-    assert_eq!(std::fs::read(&big).unwrap(), before, "original unchanged");
+    // ── Preview copies. Each source is made with FFmpeg; originals must stay byte-for-byte unchanged.
+    let make = |name: &str, args: &[&str]| -> PathBuf {
+        let p = dir.join(name);
+        let ok = ffmpeg::command(&tools.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).arg(&p).status().unwrap().success();
+        assert!(ok, "make {name}");
+        p
+    };
+    let pix_md5 = |p: &Path| -> String {
+        let o = ffmpeg::command(&tools.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-i"]).arg(p).args(["-map", "0:v:0", "-f", "md5", "-"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let x264 = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"];
+    // 1440p H.264 MP4: the preview plays the original (it used to get a 540p copy).
+    let mp4_1440 = make("big-1440p.mp4", &[&["-f", "lavfi", "-i", "testsrc2=s=2560x1440:r=30:d=2"][..], &x264[..]].concat());
+    let info_1440 = media::probe(&tools, &mp4_1440).unwrap();
+    assert!(!info_1440.needs_proxy, "1440p H.264 MP4 plays directly");
+    assert!(media::make_proxy(&tools, &info_1440, &cache, &AtomicBool::new(false), |_| {}).unwrap().is_none());
+    // 1440p60 H.264 in MKV with FLAC sound (like an OBS recording): the picture is copied untouched,
+    // so every decoded frame is identical; the sound becomes AAC. An old 540p copy is removed.
+    let mkv = make(
+        "obs-1440p60.mkv",
+        &[&["-f", "lavfi", "-i", "testsrc2=s=2560x1440:r=60:d=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2"][..], &x264[..], &["-c:a", "flac"][..]].concat(),
+    );
+    let mkv_before = std::fs::read(&mkv).unwrap();
+    let mkv_info = media::probe(&tools, &mkv).unwrap();
+    assert_eq!(mkv_info.proxy_reason.as_deref(), Some("Container can't be previewed directly"));
+    let legacy = cache.join("proxies").join(media::proxy_path(&mkv_info, &cache).file_name().unwrap().to_string_lossy().replace("_preview_v2.mp4", "_preview.mp4"));
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, b"old 540p copy").unwrap();
+    let copy = media::make_proxy(&tools, &mkv_info, &cache, &AtomicBool::new(false), |_| {}).unwrap().expect("MKV needs a copy");
+    assert!(media::is_current_proxy(&copy));
+    let cinfo = media::probe(&tools, &copy).unwrap();
+    assert!(!cinfo.needs_proxy, "the copy plays directly: {:?}", cinfo.proxy_reason);
+    assert_eq!((cinfo.width, cinfo.height, cinfo.audio_codec.as_deref()), (2560, 1440, Some("aac")));
+    assert!((cinfo.duration_sec - mkv_info.duration_sec).abs() < 0.05, "the copy keeps timing");
+    assert_eq!(pix_md5(&copy), pix_md5(&mkv), "the remuxed picture is identical to the original");
+    assert!(!legacy.exists(), "the old 540p copy is removed");
+    assert_eq!(std::fs::read(&mkv).unwrap(), mkv_before, "original unchanged");
+    // Portrait 4K: re-encoded with a 1080 short side (the old rule made portrait copies 304×540).
+    let tall = make("tall-2160x3840.mp4", &[&["-f", "lavfi", "-i", "testsrc2=s=2160x3840:r=30:d=1"][..], &x264[..]].concat());
+    let tall_info = media::probe(&tools, &tall).unwrap();
+    assert_eq!(tall_info.proxy_reason.as_deref(), Some("Large footage (2160×3840)"));
+    let tcopy = media::make_proxy(&tools, &tall_info, &cache, &AtomicBool::new(false), |_| {}).unwrap().expect("4K needs a copy");
+    let tinfo = media::probe(&tools, &tcopy).unwrap();
+    assert_eq!((tinfo.width, tinfo.height), (1080, 1920));
+    assert!((tinfo.duration_sec - tall_info.duration_sec).abs() < 0.05, "the copy keeps timing");
 
     // ── Video with sound gets a waveform too (shown when its sound is detached).
     let pulse_info = media::import(&tools, Path::new(pulse), &cache).expect("probe pulse");

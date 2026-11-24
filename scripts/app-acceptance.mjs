@@ -5,7 +5,7 @@
 //
 // Produces screenshots and a JSON report in <work-dir>.
 import { spawn, execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [exe, work, cli] = process.argv.slice(2);
@@ -291,6 +291,79 @@ async function main() {
       c.store.set({ assetStatus: { ...S().assetStatus, [a.id]: { ...S().assetStatus[a.id], offline: false } } });
       return { ok, path: D().assets[0].localPath, sameHash: info.hash === a.hash };`);
     log('Relink to the moved file (same content hash)', relinked.ok && relinked.sameHash && relinked.path === renamed, relinked);
+
+    // ── Preview copies: a 1440p60 H.264 MKV (like an OBS recording) gets an MP4 copy with the
+    // picture untouched, so the preview decodes the full 2560×1440 frames and matches the source.
+    const ffmpegBin = ff.tools.ffmpeg;
+    const ffprobeBin = ff.tools.ffprobe;
+    const obs = join(work, 'obs-1440p60.mkv');
+    // Tagged BT.709 so FFmpeg's reference frame and the webview convert colours the same way.
+    execFileSync(ffmpegBin, [
+      '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=s=2560x1440:r=60:d=3', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
+      '-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast',
+      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-c:a', 'aac', obs,
+    ]);
+    const proj3 = join(work, 'preview-copies.clipyard');
+    const previewState = `
+      for (let i = 0; i < 160 && S().assetStatus[D().assets[0].id]?.proxy !== 'ready'; i++) await new Promise(r => setTimeout(r, 250));
+      A.seek(30);
+      await new Promise(r => setTimeout(r, 1800));
+      const v = [...c.engine().entries.values()].find(e => e.el instanceof HTMLVideoElement);
+      const st = S().assetStatus[D().assets[0].id];
+      return { proxy: st.proxy, reason: st.proxyReason, proxyPath: D().assets[0].proxyPath, decoded: v ? [v.el.videoWidth, v.el.videoHeight] : null, failed: v?.failed ?? null, dirty: c.isDirty() };`;
+    const pcopy = await app.evaluate(`${C}
+      c.store.set({ screen: 'welcome', history: null });
+      await A.newProject({ name: 'Preview copies', aspect: '16:9', resolution: '1440p', fps: 60 });
+      const [id] = await A.importPaths(${JSON.stringify([obs])});
+      A.addAssetToTimeline(id);
+      ${previewState}`);
+    const copyProbe = pcopy.proxyPath && existsSync(pcopy.proxyPath) ? execFileSync(ffprobeBin, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,width,height', '-of', 'csv=p=0', pcopy.proxyPath]).toString().trim() : '';
+    log(
+      'A 1440p60 H.264 MKV gets a full-size MP4 preview copy; the preview decodes 2560×1440',
+      pcopy.proxy === 'ready' && /Container/.test(pcopy.reason ?? '') && /_preview_v2\.mp4$/.test(pcopy.proxyPath ?? '') && copyProbe === 'h264,2560,1440' && pcopy.decoded?.join() === '2560,1440' && pcopy.failed === false,
+      { ...pcopy, copyProbe },
+    );
+    // Preview frame 30 (0.5 s at 60 fps) against the same source frame scaled to the canvas.
+    const srcPng = join(work, 'obs-frame-30.png');
+    const canvasSize = await app.evaluate(`const pc = document.querySelector('.preview-canvas'); return [pc.width, pc.height];`);
+    execFileSync(ffmpegBin, ['-hide_banner', '-v', 'error', '-y', '-i', obs, '-vf', `select=eq(n\\,30),scale=${canvasSize[0]}:${canvasSize[1]}:flags=area`, '-fps_mode', 'passthrough', '-frames:v', '1', srcPng]);
+    const match = await app.evaluate(`
+      const pc = document.querySelector('.preview-canvas');
+      const w = pc.width, h = pc.height;
+      const prev = pc.getContext('2d').getImageData(0, 0, w, h).data;
+      await window.__TAURI_INTERNALS__.invoke('check_paths', { items: [{ id: 'x', localPath: ${JSON.stringify(srcPng)}, relativePath: null, projectDir: null, proxyPath: null, kind: null, hasAudio: false, thumbPath: null, stripPath: null, wavePath: null }] });
+      const img = new Image(); img.crossOrigin = 'anonymous';
+      await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error('source frame did not load')); img.src = window.__TAURI_INTERNALS__.convertFileSrc(${JSON.stringify(srcPng)}, 'asset') + '?v=' + Date.now(); });
+      const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+      const cx = cv.getContext('2d'); cx.drawImage(img, 0, 0, w, h);
+      const src = cx.getImageData(0, 0, w, h).data;
+      let sum = 0, big = 0;
+      for (let i = 0; i < prev.length; i += 4) {
+        const d = (Math.abs(prev[i] - src[i]) + Math.abs(prev[i + 1] - src[i + 1]) + Math.abs(prev[i + 2] - src[i + 2])) / 3;
+        sum += d; if (d > 48) big++;
+      }
+      return { meanDiff: +(sum / (prev.length / 4)).toFixed(2), farOffPct: +((100 * big) / (prev.length / 4)).toFixed(2), size: w + '×' + h };`);
+    log('The preview of the MKV matches the source frame', match.meanDiff < 6 && match.farOffPct < 2, match);
+    await app.shot('05b-preview-copy');
+
+    // A project saved by an older version points at a 540p copy: opening it rebuilds the copy at
+    // full size, removes the old one, and doesn't count as an unsaved change.
+    await app.evaluate(`${C} await A.writeProject(${JSON.stringify(proj3)}); c.store.set({ screen: 'welcome', history: null }); return true;`);
+    await sleep(500);
+    const legacyCopy = pcopy.proxyPath.replace(/_preview_v2\.mp4$/, '_preview.mp4');
+    execFileSync(ffmpegBin, ['-hide_banner', '-loglevel', 'error', '-y', '-i', obs, '-vf', 'scale=-2:540', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-c:a', 'aac', '-movflags', '+faststart', legacyCopy]);
+    rmSync(pcopy.proxyPath, { force: true });
+    const saved = JSON.parse(readFileSync(proj3, 'utf8'));
+    saved.doc.assets[0].proxyPath = legacyCopy;
+    writeFileSync(proj3, JSON.stringify(saved, null, 2));
+    const upgraded = await app.evaluate(`${C}
+      await A.openProjectPath(${JSON.stringify(proj3)});
+      ${previewState}`);
+    log(
+      'An old 540p preview copy is rebuilt at full size on open and removed, with no unsaved changes',
+      upgraded.proxy === 'ready' && upgraded.proxyPath === pcopy.proxyPath && existsSync(pcopy.proxyPath) && !existsSync(legacyCopy) && upgraded.decoded?.join() === '2560,1440' && upgraded.dirty === false,
+      { ...upgraded, legacyLeft: existsSync(legacyCopy) },
+    );
 
     // ── Keyboard: shortcuts drive the editor
     const kb = await app.evaluate(`${C}

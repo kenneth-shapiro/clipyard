@@ -206,8 +206,9 @@ fn finish_job(app: &AppHandle, id: &str) {
     app.state::<AppState>().jobs.lock().unwrap().remove(id);
 }
 
+/// Make (or reuse) the copy the preview plays; `None` when the preview plays the original.
 #[tauri::command]
-pub async fn start_proxy(app: AppHandle, job_id: String, info: MediaInfo) -> Result<String, CoreError> {
+pub async fn start_proxy(app: AppHandle, job_id: String, info: MediaInfo) -> Result<Option<String>, CoreError> {
     let cancel = register_job(&app, &job_id);
     let app2 = app.clone();
     let id2 = job_id.clone();
@@ -221,8 +222,10 @@ pub async fn start_proxy(app: AppHandle, job_id: String, info: MediaInfo) -> Res
                 let _ = app2.emit("proxy-progress", json!({ "jobId": id2, "progress": progress }));
             }
         })?;
-        allow(&app2, &p);
-        Ok(p.to_string_lossy().to_string())
+        if let Some(p) = &p {
+            allow(&app2, p);
+        }
+        Ok(p.map(|p| p.to_string_lossy().to_string()))
     })
     .await
     .map_err(|e| CoreError::Io(e.to_string()))?;
@@ -310,6 +313,8 @@ pub struct PathCheckResult {
     /// "ok" | "moved" (found via relative path) | "missing"
     status: &'static str,
     resolved_path: Option<String>,
+    /// False when the preview copy is gone or was made with older rules (the 540p copies), so
+    /// it should be rebuilt.
     proxy_ok: bool,
     /// False when the cached poster/filmstrip/waveform is gone and should be rebuilt.
     thumbs_ok: bool,
@@ -325,7 +330,7 @@ pub fn check_paths(app: AppHandle, items: Vec<PathCheck>) -> Vec<PathCheckResult
     items
         .into_iter()
         .map(|it| {
-            let proxy_ok = is_file(&it.proxy_path);
+            let proxy_ok = is_file(&it.proxy_path) && it.proxy_path.as_deref().is_some_and(|p| media::is_current_proxy(Path::new(p)));
             if let Some(p) = it.proxy_path.as_deref().filter(|_| proxy_ok) {
                 allow(&app, Path::new(p));
             }

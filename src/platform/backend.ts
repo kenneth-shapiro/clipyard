@@ -150,7 +150,8 @@ export const backend = {
   exportEncoders: () => invoke<EncoderSupport>('export_encoders'),
   loadLut: (path: string) => invoke<LutData>('load_lut', { path }),
   importMedia: (paths: string[]) => invoke<ImportResult[]>('import_media', { paths }),
-  startProxy: (jobId: string, info: MediaInfo) => invoke<string>('start_proxy', { jobId, info }),
+  /** Make (or reuse) the copy the preview plays; null when the preview can play the original. */
+  startProxy: (jobId: string, info: MediaInfo) => invoke<string | null>('start_proxy', { jobId, info }),
   cancelJob: (jobId: string) => invoke<boolean>('cancel_job', { jobId }),
   checkPaths: (items: PathCheck[]) => invoke<PathCheckResult[]>('check_paths', { items }),
   ensureThumbnails: (items: ThumbRequest[]) => invoke<ThumbResult[]>('ensure_thumbnails', { items }),

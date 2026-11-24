@@ -87,6 +87,99 @@ const BROWSER_VIDEO: [&str; 4] = ["h264", "vp8", "vp9", "av1"];
 const BROWSER_AUDIO: [&str; 9] = ["aac", "mp3", "opus", "vorbis", "flac", "pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_u8"];
 const BROWSER_PIX: [&str; 3] = ["yuv420p", "yuvj420p", "nv12"];
 
+/// Largest picture the preview plays directly: 2560×1600 (1440p and below), which WebView2 decodes
+/// in hardware. Bigger footage gets a re-encoded preview copy.
+const MAX_PREVIEW_PIXELS: u64 = 2560 * 1600;
+/// Short side of re-encoded preview copies.
+const PREVIEW_SHORT_SIDE: u32 = 1080;
+
+/// The facts about a video file that decide how the preview can play it.
+#[derive(Debug, Clone)]
+pub struct VideoTraits {
+    pub codec: String,
+    pub pix_fmt: String,
+    /// Displayed size (rotation applied).
+    pub width: u32,
+    pub height: u32,
+    /// ffprobe's container name, e.g. `mov,mp4,m4a,3gp,3g2,mj2` or `matroska,webm`.
+    pub format_name: String,
+    pub audio_codec: Option<String>,
+}
+
+/// How the preview plays a video file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreviewPlan {
+    /// The webview plays the original file.
+    Original,
+    /// The picture plays as it is but the container (or the sound) doesn't: copy the picture into
+    /// an MP4 untouched, so the preview shows exactly the original pixels.
+    Remux { copy_audio: bool },
+    /// Re-encode the picture at this size (short side at most 1080).
+    Encode { width: u32, height: u32 },
+}
+
+/// Decide how the preview plays a video, with the reason shown when it needs a copy.
+pub fn preview_plan(t: &VideoTraits) -> (PreviewPlan, Option<String>) {
+    let (w, h) = (t.width, t.height);
+    let large = (w as u64) * (h as u64) > MAX_PREVIEW_PIXELS;
+    let codec_ok = BROWSER_VIDEO.contains(&t.codec.as_str());
+    let pix_ok = BROWSER_PIX.contains(&t.pix_fmt.as_str());
+    let f = t.format_name.as_str();
+    let container_ok = f.contains("mp4") || f.contains("mov") || (f.contains("webm") && t.codec != "h264");
+    let audio = t.audio_codec.as_deref();
+    let reason = if large {
+        Some(format!("Large footage ({w}×{h})"))
+    } else if !codec_ok {
+        Some(format!("{} video can't be previewed directly", t.codec))
+    } else if !pix_ok {
+        Some(format!("{} pixels can't be previewed directly", t.pix_fmt))
+    } else if !container_ok {
+        Some("Container can't be previewed directly".to_string())
+    } else if let Some(a) = audio.filter(|a| !BROWSER_AUDIO.contains(a)) {
+        Some(format!("{a} audio can't be previewed directly"))
+    } else {
+        None
+    };
+    let plan = if reason.is_none() {
+        PreviewPlan::Original
+    } else if !large && t.codec == "h264" && pix_ok {
+        PreviewPlan::Remux { copy_audio: audio.map_or(true, |a| a == "aac" || a == "mp3") }
+    } else {
+        let (width, height) = encode_size(w, h);
+        PreviewPlan::Encode { width, height }
+    };
+    (plan, reason)
+}
+
+/// Size of a re-encoded preview copy: the short side at most 1080, both sides even.
+fn encode_size(w: u32, h: u32) -> (u32, u32) {
+    let short = w.min(h).max(1);
+    if short <= PREVIEW_SHORT_SIDE {
+        return ((w / 2 * 2).max(2), (h / 2 * 2).max(2));
+    }
+    let s = PREVIEW_SHORT_SIDE as f64 / short as f64;
+    let even = |v: f64| (((v / 2.0).round() as u32) * 2).max(2);
+    (even(w as f64 * s), even(h as f64 * s))
+}
+
+/// The video traits in ffprobe's JSON (`-show_format -show_streams`), or `None` without a picture.
+fn traits_of(v: &serde_json::Value) -> Option<VideoTraits> {
+    let streams = v["streams"].as_array()?;
+    let vs = streams.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64().unwrap_or(0) == 0)?;
+    let (mut w, mut h) = (vs["width"].as_u64().unwrap_or(0) as u32, vs["height"].as_u64().unwrap_or(0) as u32);
+    if rotation_of(vs).rem_euclid(180) == 90 {
+        std::mem::swap(&mut w, &mut h);
+    }
+    Some(VideoTraits {
+        codec: vs["codec_name"].as_str().unwrap_or("unknown").to_string(),
+        pix_fmt: vs["pix_fmt"].as_str().unwrap_or("").to_string(),
+        width: w,
+        height: h,
+        format_name: v["format"]["format_name"].as_str().unwrap_or("").to_string(),
+        audio_codec: streams.iter().find(|s| s["codec_type"] == "audio").and_then(|a| a["codec_name"].as_str().map(String::from)),
+    })
+}
+
 fn rotation_of(stream: &serde_json::Value) -> i64 {
     if let Some(list) = stream["side_data_list"].as_array() {
         for sd in list {
@@ -179,21 +272,7 @@ pub fn probe(tools: &FfmpegTools, path: &Path) -> CoreResult<MediaInfo> {
             info.duration_sec = dur.ok_or_else(|| CoreError::Media("Couldn't determine how long this video is. It may be damaged.".into()))?;
             info.kind = "video".into();
             info.source_fps = vs["avg_frame_rate"].as_str().and_then(parse_rate).or_else(|| vs["r_frame_rate"].as_str().and_then(parse_rate));
-            let pix = vs["pix_fmt"].as_str().unwrap_or("");
-            let container_ok = format_name.contains("mp4") || format_name.contains("mov") || (format_name.contains("webm") && codec != "h264");
-            let reason = if (w as u64) * (h as u64) > 1920 * 1088 {
-                Some(format!("Large footage ({w}×{h})"))
-            } else if !BROWSER_VIDEO.contains(&codec.as_str()) {
-                Some(format!("{codec} video can't be previewed directly"))
-            } else if !BROWSER_PIX.contains(&pix) {
-                Some(format!("{pix} pixels can't be previewed directly"))
-            } else if !container_ok {
-                Some("Container can't be previewed directly".to_string())
-            } else if info.audio_codec.as_deref().is_some_and(|a| !BROWSER_AUDIO.contains(&a)) {
-                Some(format!("{} audio can't be previewed directly", info.audio_codec.clone().unwrap_or_default()))
-            } else {
-                None
-            };
+            let reason = traits_of(&v).and_then(|t| preview_plan(&t).1);
             info.needs_proxy = reason.is_some();
             info.proxy_reason = reason;
         }
@@ -349,51 +428,137 @@ pub fn make_thumbnails(tools: &FfmpegTools, info: &mut MediaInfo, cache: &Path) 
     }
 }
 
+/// Version of video preview copies. Copies made with older rules (540p) have other names, so they
+/// are rebuilt instead of reused.
+const VIDEO_PROXY_SUFFIX: &str = "_preview_v2.mp4";
+
+/// Where the preview copy of a media item lives in the cache.
 pub fn proxy_path(info: &MediaInfo, cache: &Path) -> PathBuf {
-    let ext = if info.kind == "audio" { "m4a" } else { "mp4" };
-    cache.join("proxies").join(format!("{}_preview.{ext}", cache_key(info)))
+    let name = if info.kind == "audio" { format!("{}_preview.m4a", cache_key(info)) } else { format!("{}{VIDEO_PROXY_SUFFIX}", cache_key(info)) };
+    cache.join("proxies").join(name)
 }
 
-/// Build a low-resolution H.264/AAC preview copy. Reuses an existing proxy. Never touches the original.
-pub fn make_proxy(tools: &FfmpegTools, info: &MediaInfo, cache: &Path, cancel: &AtomicBool, mut on_progress: impl FnMut(f64)) -> CoreResult<PathBuf> {
+/// True when `path` is a preview copy made with the current rules (so it can be kept).
+pub fn is_current_proxy(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    name.ends_with(VIDEO_PROXY_SUFFIX) || name.ends_with("_preview.m4a")
+}
+
+/// The low-resolution copy older versions made for this video.
+fn legacy_proxy_path(info: &MediaInfo, cache: &Path) -> PathBuf {
+    cache.join("proxies").join(format!("{}_preview.mp4", cache_key(info)))
+}
+
+/// Read the traits that decide how the preview plays a video file.
+fn video_traits(tools: &FfmpegTools, path: &Path) -> CoreResult<VideoTraits> {
+    if !path.is_file() {
+        return Err(CoreError::NotFound(format!("{} is missing. Relink it first.", path.display())));
+    }
+    let out = command(&tools.ffprobe)
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+        .arg(path)
+        .output()
+        .map_err(|e| CoreError::FfmpegMissing(format!("Couldn't run ffprobe: {e}")))?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    traits_of(&v).filter(|_| out.status.success()).ok_or_else(|| CoreError::Media("Clipyard couldn't read the picture of this file.".into()))
+}
+
+/// Make the copy the preview plays, when it needs one, and return its path; `None` when the
+/// preview plays the original. Video that only the container (or the sound) stops the preview
+/// from playing is copied into an MP4 without re-encoding the picture, so the preview shows the
+/// original pixels; anything else is re-encoded with its short side at most 1080. Reuses an
+/// existing copy and removes the low-resolution copy older versions made. Never touches the original.
+pub fn make_proxy(tools: &FfmpegTools, info: &MediaInfo, cache: &Path, cancel: &AtomicBool, mut on_progress: impl FnMut(f64)) -> CoreResult<Option<PathBuf>> {
+    let src = Path::new(&info.path);
+    let traits = if info.kind == "audio" { None } else { Some(video_traits(tools, src)?) };
+    let plan = traits.as_ref().map(|t| preview_plan(t).0);
+    let legacy = legacy_proxy_path(info, cache);
+    if plan == Some(PreviewPlan::Original) {
+        let _ = std::fs::remove_file(&legacy);
+        on_progress(1.0);
+        return Ok(None);
+    }
     let out = proxy_path(info, cache);
     if out.is_file() {
+        let _ = std::fs::remove_file(&legacy);
         on_progress(1.0);
-        return Ok(out);
+        return Ok(Some(out));
     }
     let dir = out.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&dir).map_err(|e| CoreError::from_io(&e, "create the preview cache folder"))?;
-    // Preview copies are ~1.2 Mbit/s; require that plus a margin.
-    disk::ensure_space(&dir, (info.duration_sec * 200_000.0) as u64 + 32 * 1024 * 1024, "create a preview copy")?;
     let tmp = out.with_extension(format!("partial.{}", out.extension().unwrap().to_string_lossy()));
-    let mut args: Vec<OsString> = vec!["-i".into(), OsString::from(&info.path)];
-    if info.kind == "audio" {
-        args.extend(["-vn".into(), "-map".into(), "0:a:0".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "160k".into()]);
-    } else {
-        let h = (info.height.min(540) / 2) * 2;
-        args.extend([
-            "-map".into(), "0:v:0".into(), "-map".into(), "0:a:0?".into(),
-            "-vf".into(), format!("scale=-2:{h}").into(),
-            "-c:v".into(), tools.video_encoder.clone().into(),
-        ]);
-        if tools.video_encoder == "libx264" {
-            args.extend(["-preset".into(), "veryfast".into(), "-crf".into(), "26".into(), "-g".into(), "15".into()]);
-        }
-        args.extend(["-pix_fmt".into(), "yuv420p".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "128k".into(), "-ac".into(), "2".into()]);
-    }
-    args.extend(["-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into(), tmp.clone().into()]);
     let total = info.duration_sec.max(0.001);
-    let result = run_ffmpeg(tools, &args, cancel, |p| on_progress((p.out_time_sec / total).clamp(0.0, 0.99)));
-    if let Err(e) = result.map(|_| ()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    let mut run = |args: Vec<OsString>| -> CoreResult<()> {
+        let mut all: Vec<OsString> = vec!["-i".into(), src.as_os_str().to_owned()];
+        all.extend(args);
+        all.extend(["-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into(), tmp.clone().into()]);
+        let r = run_ffmpeg(tools, &all, cancel, |p| on_progress((p.out_time_sec / total).clamp(0.0, 0.99))).map(|_| ());
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r
+    };
+    let encode_space = (info.duration_sec * 1_250_000.0) as u64 + 32 * 1024 * 1024;
+    match plan {
+        None => {
+            disk::ensure_space(&dir, (info.duration_sec * 30_000.0) as u64 + 16 * 1024 * 1024, "create a preview copy")?;
+            run(vec!["-vn".into(), "-map".into(), "0:a:0".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "160k".into()])?;
+        }
+        Some(PreviewPlan::Remux { copy_audio }) => {
+            // The copy is about as big as the original.
+            let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+            disk::ensure_space(&dir, size + 64 * 1024 * 1024, "create a preview copy")?;
+            let mut args: Vec<OsString> = vec!["-map".into(), "0:v:0".into(), "-map".into(), "0:a:0?".into(), "-c:v".into(), "copy".into()];
+            args.extend(audio_args(copy_audio));
+            if let Err(e) = run(args) {
+                if e.kind() == "cancelled" || e.kind() == "diskFull" {
+                    return Err(e);
+                }
+                // Some streams can't be repackaged as they are; re-encode those instead.
+                let t = traits.as_ref().unwrap();
+                let (w, h) = encode_size(t.width, t.height);
+                disk::ensure_space(&dir, encode_space, "create a preview copy")?;
+                run(encode_args(tools, w, h))?;
+            }
+        }
+        Some(PreviewPlan::Encode { width, height }) => {
+            disk::ensure_space(&dir, encode_space, "create a preview copy")?;
+            run(encode_args(tools, width, height))?;
+        }
+        Some(PreviewPlan::Original) => unreachable!(),
     }
     std::fs::rename(&tmp, &out).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         CoreError::from_io(&e, "save the preview copy")
     })?;
+    let _ = std::fs::remove_file(&legacy);
     on_progress(1.0);
-    Ok(out)
+    Ok(Some(out))
+}
+
+fn audio_args(copy: bool) -> Vec<OsString> {
+    if copy {
+        vec!["-c:a".into(), "copy".into()]
+    } else {
+        vec!["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-ac".into(), "2".into()]
+    }
+}
+
+/// Re-encode the picture at `w`×`h`: sharp enough for text, keyframes every 15 frames for scrubbing.
+fn encode_args(tools: &FfmpegTools, w: u32, h: u32) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "-map".into(), "0:v:0".into(), "-map".into(), "0:a:0?".into(),
+        "-vf".into(), format!("scale={w}:{h}").into(),
+        "-c:v".into(), tools.video_encoder.clone().into(),
+    ];
+    if tools.video_encoder == "libx264" {
+        args.extend(["-preset".into(), "veryfast".into(), "-crf".into(), "20".into()]);
+    } else {
+        args.extend(["-b:v".into(), "8M".into()]);
+    }
+    args.extend(["-g".into(), "15".into(), "-pix_fmt".into(), "yuv420p".into()]);
+    args.extend(audio_args(false));
+    args
 }
 
 // ───────────────────────────── derived copies (reverse, noise reduction) ─────────────────────────────
@@ -588,5 +753,55 @@ mod tests {
             assert!(key.chars().all(|c| c.is_ascii_hexdigit()), "{hash} -> {key}");
             assert_eq!(proxy_path(&bad, cache).parent().unwrap(), cache.join("proxies"));
         }
+    }
+
+    fn traits(codec: &str, pix: &str, w: u32, h: u32, format: &str, audio: Option<&str>) -> VideoTraits {
+        VideoTraits { codec: codec.into(), pix_fmt: pix.into(), width: w, height: h, format_name: format.into(), audio_codec: audio.map(String::from) }
+    }
+
+    const MKV: &str = "matroska,webm";
+    const MP4: &str = "mov,mp4,m4a,3gp,3g2,mj2";
+
+    #[test]
+    fn preview_plays_1440p_and_remuxes_what_only_the_container_blocks() {
+        // 1440p H.264 MP4 plays as it is (it used to get a 540p copy).
+        assert_eq!(preview_plan(&traits("h264", "yuv420p", 2560, 1440, MP4, Some("aac"))), (PreviewPlan::Original, None));
+        // OBS's 1440p H.264 MKV: the picture is copied untouched, AAC sound too.
+        let (plan, reason) = preview_plan(&traits("h264", "yuv420p", 2560, 1440, MKV, Some("aac")));
+        assert_eq!(plan, PreviewPlan::Remux { copy_audio: true });
+        assert_eq!(reason.as_deref(), Some("Container can't be previewed directly"));
+        // MP3 is copied; other sound is re-encoded to AAC; no sound at all is fine.
+        assert_eq!(preview_plan(&traits("h264", "yuv420p", 1920, 1080, MKV, Some("mp3"))).0, PreviewPlan::Remux { copy_audio: true });
+        assert_eq!(preview_plan(&traits("h264", "nv12", 1920, 1080, MKV, Some("flac"))).0, PreviewPlan::Remux { copy_audio: false });
+        assert_eq!(preview_plan(&traits("h264", "yuv420p", 1920, 1080, MP4, Some("ac3"))).0, PreviewPlan::Remux { copy_audio: false });
+        assert_eq!(preview_plan(&traits("h264", "yuv420p", 1080, 1920, MKV, None)).0, PreviewPlan::Remux { copy_audio: true });
+        // Portrait 1600×2560 is within the limit too.
+        assert_eq!(preview_plan(&traits("h264", "yuv420p", 1600, 2560, MP4, Some("aac"))).0, PreviewPlan::Original);
+    }
+
+    #[test]
+    fn preview_reencodes_big_or_unplayable_pictures_with_a_1080_short_side() {
+        let enc = |w, h| PreviewPlan::Encode { width: w, height: h };
+        // 4K: landscape and portrait both keep a 1080 short side (portrait used to become 304×540).
+        let (plan, reason) = preview_plan(&traits("h264", "yuv420p", 3840, 2160, MP4, Some("aac")));
+        assert_eq!(plan, enc(1920, 1080));
+        assert_eq!(reason.as_deref(), Some("Large footage (3840×2160)"));
+        assert_eq!(preview_plan(&traits("h264", "yuv420p", 2160, 3840, MKV, Some("aac"))).0, enc(1080, 1920));
+        assert_eq!(preview_plan(&traits("h264", "yuv420p", 4096, 2160, MP4, None)).0, enc(2048, 1080));
+        // HEVC, 10-bit and 4:4:4 H.264 can't be copied: re-encoded, never upscaled.
+        assert_eq!(preview_plan(&traits("hevc", "yuv420p", 1080, 1920, MP4, Some("aac"))).0, enc(1080, 1920));
+        assert_eq!(preview_plan(&traits("h264", "yuv420p10le", 2560, 1440, MKV, None)).0, enc(1920, 1080));
+        assert_eq!(preview_plan(&traits("h264", "yuv444p", 1279, 721, MP4, None)).0, enc(1278, 720));
+        assert_eq!(preview_plan(&traits("prores", "yuv422p10le", 1920, 1080, MP4, Some("pcm_s16le"))).1.as_deref(), Some("prores video can't be previewed directly"));
+    }
+
+    #[test]
+    fn only_current_copies_are_kept() {
+        let cache = Path::new("C:/cache");
+        let v = stub_info(Path::new("C:/a.mkv"), "video", true, 1.0, "sha256p:0123456789abcdef0123456789abcdef0123");
+        let a = stub_info(Path::new("C:/a.wav"), "audio", true, 1.0, "sha256p:0123456789abcdef0123456789abcdef0123");
+        assert!(is_current_proxy(&proxy_path(&v, cache)));
+        assert!(is_current_proxy(&proxy_path(&a, cache)));
+        assert!(!is_current_proxy(&legacy_proxy_path(&v, cache)), "the old 540p copies are rebuilt");
     }
 }

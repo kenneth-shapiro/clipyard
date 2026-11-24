@@ -505,6 +505,7 @@ async function openDoc(doc: ProjectDoc, projectPath: string | null, opts: { dirt
   for (const a of doc.assets) assetStatus[a.id] = statusFor();
   let working = doc;
   const regen: string[] = [];
+  const staleProxies: string[] = [];
   const thumbRegen: string[] = [];
   if (isDesktop() && doc.assets.length) {
     const checks = await backend.checkPaths(
@@ -529,8 +530,9 @@ async function openDoc(doc: ProjectDoc, projectPath: string | null, opts: { dirt
         moved++;
         working = { ...working, assets: working.assets.map((x) => (x.id === c.id ? { ...x, localPath: c.resolvedPath! } : x)) };
       }
+      // A preview copy that's gone, or was made with older rules (540p), is rebuilt.
       if (a.proxyPath && !c.proxyOk) {
-        working = ops.patchAsset(working, c.id, { proxyPath: null });
+        staleProxies.push(c.id);
         if (c.status !== 'missing') regen.push(c.id);
       }
       if (a.proxyPath && c.proxyOk) assetStatus[c.id] = { ...assetStatus[c.id], needsProxy: true, proxy: 'ready', proxyProgress: 1 };
@@ -540,10 +542,12 @@ async function openDoc(doc: ProjectDoc, projectPath: string | null, opts: { dirt
     const missing = checks.filter((c) => c.status === 'missing').length;
     if (missing) toast('error', `${missing} media file${missing > 1 ? 's are' : ' is'} offline. Use “Relink” in the media bin to find ${missing > 1 ? 'them' : 'it'}.`);
   }
-  // Thumbnails missing from the cache are rebuilt in the background; until then the bin and
-  // timeline show the kind icon. That's display state, so it never counts as an unsaved change.
+  // Thumbnails and preview copies missing from the cache are rebuilt in the background; until then
+  // the bin and timeline show the kind icon and the preview says it's building the copy. That's
+  // display state, so it never counts as an unsaved change.
   let shown = working;
   for (const id of thumbRegen) shown = ops.patchAsset(shown, id, { thumbPath: null, stripPath: null, wavePath: null });
+  for (const id of staleProxies) shown = ops.patchAsset(shown, id, { proxyPath: null });
   if (shown !== working) revs.set(shown, revOf(working));
   const history = createHistory(shown);
   // Recovered edits and auto-fixed paths (moved media) count as unsaved changes.
@@ -848,7 +852,8 @@ export async function startProxy(assetId: string) {
   try {
     const path = await backend.startProxy(jobId, assetToMediaInfo(a, st.proxyReason));
     mapDocs((x) => ops.patchAsset(x, assetId, { proxyPath: path }));
-    setStatus({ proxy: 'ready', proxyProgress: 1, jobId: null });
+    // null: the preview plays the original (e.g. 1440p MP4 that older versions copied at 540p).
+    setStatus(path ? { proxy: 'ready', proxyProgress: 1, jobId: null } : { proxy: 'none', proxyProgress: 0, jobId: null, needsProxy: false, proxyReason: null });
     scheduleAutosave();
   } catch (e) {
     if (errorKind(e) === 'cancelled') setStatus({ proxy: 'none', jobId: null, proxyProgress: 0 });
