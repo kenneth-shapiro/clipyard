@@ -144,7 +144,8 @@ export interface EditorState {
   autosaveError: string | null;
   shortcutsOpen: boolean;
   binDrag: PanelDrag | null;
-  dropHover: boolean;
+  /** Files from the computer being dragged over the window (page pixels), or null. */
+  fileDrag: { x: number; y: number } | null;
   timelineHeight: number;
   leftTab: LeftTab;
   /** Player view (not project data): zoom (0 = fit), half-resolution preview, rulers and guides. */
@@ -214,7 +215,7 @@ export const store = new Store<EditorState>({
   autosaveError: null,
   shortcutsOpen: false,
   binDrag: null,
-  dropHover: false,
+  fileDrag: null,
   timelineHeight: typeof window === 'undefined' ? 300 : Math.max(220, Math.min(330, Math.round(window.innerHeight * 0.36))),
   leftTab: 'media',
   player: { zoom: 0, half: false, rulers: false, guides: { x: [], y: [] }, safeZone: false },
@@ -802,8 +803,12 @@ export async function importDialog() {
   if (paths.length) await importPaths(paths);
 }
 
-/** Import files into the open project. Returns the asset ids that were added (in order). */
-export async function importPaths(paths: string[]): Promise<string[]> {
+/**
+ * Import files into the open project. Returns the asset ids in input order (files already in the
+ * project give their existing id). `forTimeline`: the files are being dropped on the timeline, so
+ * files already in the project are fine and need no notice.
+ */
+export async function importPaths(paths: string[], opts: { forTimeline?: boolean } = {}): Promise<string[]> {
   if (!store.get().history) return [];
   if (!requireFfmpeg()) return [];
   const srt = paths.filter((p) => p.toLowerCase().endsWith('.srt'));
@@ -843,7 +848,7 @@ export async function importPaths(paths: string[]): Promise<string[]> {
     store.set((s) => ({ assetStatus: { ...statuses, ...s.assetStatus } }));
     const added = assets.filter((a) => store.get().history!.present.assets.some((x) => x.id === a.id));
     if (added.length) toast('success', `Imported ${added.length} file${added.length > 1 ? 's' : ''}.`);
-    else toast('info', 'Those files are already in the project.');
+    else if (!opts.forTimeline) toast('info', 'Those files are already in the project.');
     for (const a of added) if (statuses[a.id].needsProxy) void startProxy(a.id);
   }
   if (errors.length) toast('error', `Couldn't import ${errors.length} file${errors.length > 1 ? 's' : ''}. ${errors.slice(0, 2).join(' · ')}`, undefined, 12000);
@@ -1304,6 +1309,48 @@ export function jumpToKeyframe(clipId: string, dir: -1 | 1, props?: KeyframeProp
   const k = Math.floor(playhead()) - clip.startTicks;
   const t = dir < 0 ? [...times].reverse().find((x) => x < k) : times.find((x) => x > k);
   if (t !== undefined) seek(clip.startTicks + t);
+}
+
+/**
+ * Add media dropped on the timeline (from the Media panel or the computer): lined up on the main
+ * track, at the drop point elsewhere. Selects the first new clip.
+ */
+export function dropAssetsOnTimeline(assetIds: string[], at: ops.DropPoint): boolean {
+  if (!assetIds.length) return false;
+  let clipIds: string[] = [];
+  const ok = apply(assetIds.length > 1 ? `Add ${assetIds.length} clips` : 'Add clip', (d) => {
+    const r = ops.dropAssets(d, assetIds, at);
+    clipIds = r.clipIds;
+    return r.doc;
+  });
+  if (ok && clipIds.length) select({ kind: 'clip', id: clipIds[0] });
+  return ok;
+}
+
+/** The timeline answers "what is under this point?" (page pixels); null = not over the timeline. */
+let timelineDropPoint: ((x: number, y: number) => ops.DropPoint | null) | null = null;
+export function setTimelineDropPoint(fn: typeof timelineDropPoint) {
+  timelineDropPoint = fn;
+}
+
+/**
+ * Files dropped from the computer at page point `at`: a project file opens; anything else is
+ * imported, and when dropped on the timeline it is also added there.
+ */
+export async function dropFiles(paths: string[], at: { x: number; y: number } | null) {
+  const proj = paths.find((p) => p.toLowerCase().endsWith('.clipyard'));
+  if (store.get().screen !== 'editor') {
+    if (proj) void openProjectPath(proj);
+    else toast('info', 'Create or open a project first, then drop media onto it.');
+    return;
+  }
+  if (proj) return void openProjectPath(proj);
+  const point = at && timelineDropPoint ? timelineDropPoint(at.x, at.y) : null;
+  const ids = await importPaths(paths, { forTimeline: !!point });
+  // Only the files that became media (not .srt captions or files that failed to import).
+  const d = docOf(store.get());
+  const media = d ? ids.filter((id) => d.assets.some((a) => a.id === id)) : [];
+  if (point && media.length) dropAssetsOnTimeline(media, point);
 }
 
 export function addAssetToTimeline(assetId: string, opts: ops.AddClipOptions = {}) {
@@ -2145,18 +2192,8 @@ export async function initApp() {
     }
   });
   void backend.onFileDrop(
-    (paths) => {
-      if (store.get().screen !== 'editor') {
-        const proj = paths.find((p) => p.toLowerCase().endsWith('.clipyard'));
-        if (proj) void openProjectPath(proj);
-        else toast('info', 'Create or open a project first, then drop media onto it.');
-        return;
-      }
-      const proj = paths.find((p) => p.toLowerCase().endsWith('.clipyard'));
-      if (proj) void openProjectPath(proj);
-      else void importPaths(paths);
-    },
-    (over) => store.set({ dropHover: over }),
+    (paths, at) => void dropFiles(paths, at),
+    (at) => store.set({ fileDrag: at }),
   );
   void backend.onCloseRequested(handleWindowClose);
 }
@@ -2188,6 +2225,8 @@ function exposeTestHooks() {
       openProjectPath,
       importPaths,
       addAssetToTimeline,
+      dropFiles,
+      dropAssetsOnTimeline,
       apply,
       undo,
       redo,

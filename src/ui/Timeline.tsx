@@ -12,6 +12,8 @@ import {
   clipFrameAtPlayhead,
   deleteSelection,
   docOf,
+  dropAssetsOnTimeline,
+  setTimelineDropPoint,
   toast,
   playhead as currentPlayhead,
   playheadStore,
@@ -73,6 +75,7 @@ export function Timeline() {
   const selection = useEditor((s) => s.selection);
   const status = useEditor((s) => s.assetStatus);
   const binDrag = useEditor((s) => s.binDrag);
+  const fileDrag = useEditor((s) => s.fileDrag);
   const playing = useEditor((s) => s.playing);
   const fps = doc.project.fps;
   const pxPerTick = zoom / fps;
@@ -120,6 +123,28 @@ export function Timeline() {
     const r = el.getBoundingClientRect();
     return Math.max(0, (clientX - r.left - HEADER_W + el.scrollLeft) / pxPerTick);
   };
+
+  /**
+   * Where media dropped at page point (x, y) goes: the track of the row under it (null over the
+   * text / caption / adjustment rows or outside the rows) and the time under it (the playhead when
+   * dropped on the toolbar). Null when the point isn't on the timeline.
+   */
+  const dropPointAt = (x: number, y: number): ops.DropPoint | null => {
+    const el = scrollRef.current;
+    const under = document.elementFromPoint(x, y) as HTMLElement | null;
+    if (!el || !under?.closest('.timeline')) return null;
+    const r = el.getBoundingClientRect();
+    const inRows = x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    const laneKey = (under.closest('.tl-row')?.querySelector('[data-lane]') as HTMLElement | null)?.dataset.lane;
+    const trackId = laneKey && doc.tracks.some((t) => t.id === laneKey) ? laneKey : null;
+    return { trackId, atTicks: Math.round(inRows ? xToTicks(x) : currentPlayhead()) };
+  };
+
+  // Files dropped from the computer ask the timeline where they landed.
+  useEffect(() => {
+    setTimelineDropPoint(dropPointAt);
+    return () => setTimelineDropPoint(null);
+  });
 
   const scrubFrom = (e: RPointerEvent) => {
     if (e.button !== 0) return;
@@ -253,6 +278,11 @@ export function Timeline() {
       const bd = store.get().binDrag;
       store.set({ binDrag: null });
       if (!bd) return;
+      if (bd.kind === 'asset') {
+        const point = dropPointAt(ev.clientX, ev.clientY);
+        if (point && doc.assets.some((a) => a.id === bd.id)) dropAssetsOnTimeline([bd.id], point);
+        return;
+      }
       const under = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
       const laneEl = under?.closest('[data-lane]') as HTMLElement | null;
       if (!laneEl) return;
@@ -281,18 +311,6 @@ export function Timeline() {
         );
         return;
       }
-      const asset = doc.assets.find((a) => a.id === bd.id);
-      if (!asset) return;
-      const kindOk = lane && lane.kind === ops.trackKindFor(asset.kind);
-      let clipId = '';
-      if (
-        apply('Add clip', (d) => {
-          const r = ops.addClip(d, asset.id, { trackId: kindOk ? lane!.id : undefined, atTicks: t });
-          clipId = r.clipId;
-          return r.doc;
-        })
-      )
-        select({ kind: 'clip', id: clipId });
     };
     window.addEventListener('pointerup', up, { once: true });
     return () => window.removeEventListener('pointerup', up);
@@ -320,6 +338,28 @@ export function Timeline() {
   };
 
   const snapLine = drag?.snap ?? null;
+
+  // Where dragged media will land, shown before the drop. Media from the panel shows the clip itself
+  // (and the main-track clips moving along); files from the computer aren't read until they're
+  // dropped, so a marker shows where they will start.
+  const dragPoint = binDrag?.kind === 'asset' ? dropPointAt(binDrag.x, binDrag.y) : fileDrag ? dropPointAt(fileDrag.x, fileDrag.y) : null;
+  let dropPreview: { doc: ProjectDoc; ghosts: Set<string> } | null = null;
+  if (binDrag?.kind === 'asset' && dragPoint && doc.assets.some((a) => a.id === binDrag.id)) {
+    try {
+      const r = ops.dropAssets(doc, [binDrag.id], dragPoint);
+      dropPreview = { doc: r.doc, ghosts: new Set(r.clipIds) };
+    } catch {
+      /* it can't go there; the drop will say why */
+    }
+  }
+  let fileMarker: { trackId: string; at: number } | null = null;
+  if (fileDrag && dragPoint) {
+    const main = ops.mainTrackId(doc);
+    const trackId = dragPoint.trackId ?? main;
+    if (trackId) fileMarker = { trackId, at: trackId === main ? ops.lineUpPlacement(doc, trackId, 0, dragPoint.atTicks).start : dragPoint.atTicks };
+  }
+  const shownClips = dropPreview ? dropPreview.doc.clips : doc.clips;
+  const receiving = fileMarker?.trackId ?? (dropPreview ? shownClips.find((c) => dropPreview!.ghosts.has(c.id))?.trackId : undefined);
 
   return (
     <section className="timeline panel" aria-label="Timeline">
@@ -376,7 +416,7 @@ export function Timeline() {
               <div key={lane.key} className={`tl-row kind-${lane.kind}`} style={{ height: lane.height }}>
                 <LaneHeader lane={lane} />
                 <div
-                  className={`tl-lane${binDrag && (lane.track || (lane.kind === 'adjust' && binDrag.kind !== 'asset' && binDrag.kind !== 'transition')) ? ' drop-target' : ''}`}
+                  className={`tl-lane${(binDrag && (lane.track || (lane.kind === 'adjust' && binDrag.kind !== 'asset' && binDrag.kind !== 'transition'))) || (fileDrag && lane.track) ? ' drop-target' : ''}${lane.track && lane.track.id === receiving ? ' drop-here' : ''}`}
                   data-lane={lane.track?.id ?? lane.key}
                   style={{ width: contentW }}
                   onPointerDown={(e) => {
@@ -433,8 +473,8 @@ export function Timeline() {
                       />
                     ))}
                   {lane.track &&
-                    doc.clips
-                      .filter((c) => c.trackId === lane.track!.id && !(drag?.kind === 'clip-move' && drag.id === c.id))
+                    shownClips
+                      .filter((c) => c.trackId === lane.track!.id && !(drag?.kind === 'clip-move' && drag.id === c.id) && !dropPreview?.ghosts.has(c.id))
                       .map((c) => (
                         <ClipItem
                           key={c.id}
@@ -454,6 +494,16 @@ export function Timeline() {
                   {lane.track && drag?.kind === 'clip-move' && drag.trackId === lane.track.id && (
                     <GhostClip doc={doc} drag={drag} pxPerTick={pxPerTick} />
                   )}
+                  {lane.track &&
+                    dropPreview &&
+                    shownClips
+                      .filter((c) => dropPreview!.ghosts.has(c.id) && c.trackId === lane.track!.id)
+                      .map((c) => <DropGhost key={c.id} clip={c} asset={doc.assets.find((a) => a.id === c.assetId)!} pxPerTick={pxPerTick} />)}
+                  {lane.track && fileMarker?.trackId === lane.track.id && (
+                    <div className="drop-marker" style={{ left: fileMarker.at * pxPerTick }} aria-hidden="true">
+                      <span>Add here</span>
+                    </div>
+                  )}
                 </div>
               </div>
             ))}
@@ -464,6 +514,17 @@ export function Timeline() {
       </div>
       {drag && <DragReadout drag={drag} fps={fps} doc={doc} />}
     </section>
+  );
+}
+
+/** The clip that dragged media will become, where it will land. */
+function DropGhost({ clip, asset, pxPerTick }: { clip: Clip; asset: Asset; pxPerTick: number }) {
+  return (
+    <div className={`clip kind-${asset.kind} ghost selected drop-ghost`} style={{ left: clip.startTicks * pxPerTick, width: ops.clipDuration(clip) * pxPerTick }} aria-hidden="true">
+      <span className="clip-body">
+        <span className="clip-label">{asset.name}</span>
+      </span>
+    </div>
   );
 }
 

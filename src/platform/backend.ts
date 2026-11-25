@@ -264,14 +264,17 @@ export const backend = {
     ask(text, { title: opts.title ?? 'Clipyard', okLabel: opts.okLabel, cancelLabel: opts.cancelLabel, kind: opts.kind ?? 'warning' }),
   alert: (text: string, title = 'Clipyard') => message(text, { title, kind: 'error' }),
 
-  onFileDrop(cb: (paths: string[]) => void, onHover: (over: boolean) => void): Promise<UnlistenFn> {
+  /** Files dragged in from the computer. Positions are page (CSS) pixels; `null` hover = the drag left. */
+  onFileDrop(cb: (paths: string[], at: { x: number; y: number }) => void, onHover: (at: { x: number; y: number } | null) => void): Promise<UnlistenFn> {
+    // Tauri reports physical pixels from the webview's top-left corner.
+    const css = (p: { x: number; y: number }) => ({ x: p.x / window.devicePixelRatio, y: p.y / window.devicePixelRatio });
     return getCurrentWebview().onDragDropEvent((e) => {
       const p = e.payload;
-      if (p.type === 'enter' || p.type === 'over') onHover(true);
-      else if (p.type === 'leave') onHover(false);
+      if (p.type === 'enter' || p.type === 'over') onHover(css(p.position));
+      else if (p.type === 'leave') onHover(null);
       else if (p.type === 'drop') {
-        onHover(false);
-        cb(p.paths);
+        onHover(null);
+        cb(p.paths, css(p.position));
       }
     });
   },

@@ -397,6 +397,30 @@ function sourceLimit(doc: ProjectDoc, clip: Clip): Ticks {
 export interface AddClipOptions {
   trackId?: string;
   atTicks?: Ticks;
+  /**
+   * Line the clip up with the clip before `atTicks` (no gap) and move the clips after it along to
+   * make room, as CapCut's main track does.
+   */
+  lineUp?: boolean;
+}
+
+/** The main track: the bottom video track (CapCut's main track). */
+export function mainTrackId(doc: ProjectDoc): string | null {
+  return doc.tracks.filter((t) => t.kind === 'video').sort((a, b) => a.order - b.order)[0]?.id ?? null;
+}
+
+/**
+ * Where a clip of `dur` ticks dropped at `at` on a lined-up track goes: right after the last clip
+ * whose middle is before the drop point (or at 0 when there is none). When the clips after it don't
+ * leave room, they move right by `shift` from index `fromIndex` on.
+ */
+export function lineUpPlacement(doc: ProjectDoc, trackId: string, dur: Ticks, at: Ticks): { start: Ticks; fromIndex: number; shift: Ticks } {
+  const list = trackClips(doc, trackId);
+  let i = 0;
+  while (i < list.length && list[i].startTicks + clipDuration(list[i]) / 2 <= at) i++;
+  const start = i === 0 ? 0 : clipEnd(list[i - 1]);
+  const next = list[i];
+  return { start, fromIndex: i, shift: next ? Math.max(0, start + dur - next.startTicks) : 0 };
 }
 
 export function addClip(doc: ProjectDoc, assetId: string, opts: AddClipOptions = {}): { doc: ProjectDoc; clipId: string } {
@@ -421,10 +445,49 @@ export function addClip(doc: ProjectDoc, assetId: string, opts: AddClipOptions =
   const dur = asset.kind === 'image' ? DEFAULT_IMAGE_SEC * doc.project.fps : asset.durationTicks;
   if (dur < 1) throw new EditError('This media is shorter than one frame at the project frame rate.');
   const desired = opts.atTicks ?? trackClips(working, trackId).reduce((m, c) => Math.max(m, clipEnd(c)), 0);
+  if (opts.lineUp) {
+    const p = lineUpPlacement(working, trackId, dur, desired);
+    // The clip goes between two clips, so a transition joining them no longer has both sides.
+    const after = trackClips(working, trackId).slice(p.fromIndex);
+    const moved = after.map((c, k) => (k === 0 || p.shift ? { ...c, startTicks: c.startTicks + p.shift, transitionIn: k === 0 ? null : c.transitionIn } : c));
+    working = moved.length ? replaceClips(working, moved) : working;
+    const clip: Clip = makeClip({ id: newId('clip'), trackId, assetId, startTicks: p.start, inTicks: 0, outTicks: dur });
+    return { doc: finalize({ ...working, clips: [...working.clips, clip] }, [trackId]), clipId: clip.id };
+  }
   const start = resolveStart(working, trackId, dur, desired);
   const clip: Clip = makeClip({ id: newId('clip'), trackId, assetId, startTicks: start, inTicks: 0, outTicks: dur });
   const next = finalize({ ...working, clips: [...working.clips, clip] }, [trackId]);
   return { doc: next, clipId: clip.id };
+}
+
+/** Where something is dropped on the timeline: the lane's track (if it is one) and the time. */
+export interface DropPoint {
+  trackId: string | null;
+  atTicks: Ticks;
+}
+
+/**
+ * Add assets dropped on the timeline, one after another from the drop point. Each goes on the
+ * dropped-on track when its kind fits, else on the first track of its kind. On the main track it
+ * lines up with the clip before it; anywhere else it starts at the drop point (or the nearest free
+ * spot).
+ */
+export function dropAssets(doc: ProjectDoc, assetIds: readonly string[], at: DropPoint): { doc: ProjectDoc; clipIds: string[] } {
+  const main = mainTrackId(doc);
+  const cursor = new Map<string, Ticks>();
+  const clipIds: string[] = [];
+  let working = doc;
+  for (const id of assetIds) {
+    const kind = trackKindFor(getAsset(working, id).kind);
+    const dropped = at.trackId ? working.tracks.find((t) => t.id === at.trackId) : undefined;
+    const trackId = dropped && dropped.kind === kind ? dropped.id : working.tracks.filter((t) => t.kind === kind).sort((a, b) => a.order - b.order)[0]?.id;
+    const r = addClip(working, id, { trackId, atTicks: (trackId ? cursor.get(trackId) : undefined) ?? Math.max(0, Math.round(at.atTicks)), lineUp: !!trackId && trackId === main });
+    working = r.doc;
+    const clip = getClip(working, r.clipId);
+    cursor.set(clip.trackId, clipEnd(clip));
+    clipIds.push(r.clipId);
+  }
+  return { doc: working, clipIds };
 }
 
 /** Move a clip to a new start (and optionally another track of the same kind). Transitions attached to it are removed. */

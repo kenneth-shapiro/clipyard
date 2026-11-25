@@ -241,7 +241,9 @@ function Editor() {
 export function App() {
   const screen = useEditor((s) => s.screen);
   const binDrag = useEditor((s) => s.binDrag);
-  const dropHover = useEditor((s) => s.dropHover);
+  const fileDrag = useEditor((s) => s.fileDrag);
+  // Over the timeline the overlay steps aside so the timeline can show where the files will go.
+  const overTimeline = !!fileDrag && !!document.elementFromPoint(fileDrag.x, fileDrag.y)?.closest('.timeline');
   useEffect(() => {
     void initApp();
     window.addEventListener('keydown', onKeyDown);
@@ -256,9 +258,12 @@ export function App() {
           {binDrag.name}
         </div>
       )}
-      {dropHover && screen === 'editor' && (
+      {fileDrag && screen === 'editor' && !overTimeline && (
         <div className="drop-overlay" aria-hidden="true">
-          <div>Drop to import media or .srt captions</div>
+          <div>
+            Drop to import media or .srt captions
+            <small>Drop on the timeline to add it there too</small>
+          </div>
         </div>
       )}
     </>
