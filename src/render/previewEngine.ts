@@ -68,9 +68,17 @@ export interface PreviewStats {
   samples: number;
   playedFrames: number;
   playedWallSec: number;
+  /** Frames drawn during playback where a clip's picture wasn't ready (the background showed through). */
+  blankFrames: number;
+  /** Draws skipped to keep the last picture on screen while a clip's picture wasn't ready. */
+  heldFrames: number;
+  /** The first few of those: what the clip's video element was doing. */
+  blanks: Array<{ frame: number; clipId: string; readyState: number; seeking: boolean; paused: boolean; currentTime: number }>;
 }
 
 const HARD_SEEK_SEC = 0.3;
+/** Longest the preview keeps showing the last picture while a clip's video is still finding its frame. */
+const HOLD_MAX_MS = 500;
 const SETTLE_SEC = 0.35;
 const MIN_RATE = 0.0625;
 const MAX_RATE = 16;
@@ -107,10 +115,16 @@ export class PreviewEngine {
   private clockStart = 0;
   private frameAtStart = 0;
   private settleUntil = new Map<string, number>();
+  /** Upcoming clips already started early so they are running when they begin (see `tick`). */
+  private prerolled = new Set<string>();
+  /** When the preview started keeping the last picture (null: not holding). */
+  private holdSince: number | null = null;
+  /** Canvas size of the last complete picture ('' = none; resizing a canvas clears it). */
+  private drawnSize = '';
   /** Measured delay between `play()` and real playback (seconds, smoothed). */
   private startLatency = 0.12;
   private startToken = 0;
-  private stats: PreviewStats = { maxDriftSec: 0, p95DriftSec: 0, samples: 0, playedFrames: 0, playedWallSec: 0 };
+  private stats: PreviewStats = { maxDriftSec: 0, p95DriftSec: 0, samples: 0, playedFrames: 0, playedWallSec: 0, blankFrames: 0, heldFrames: 0, blanks: [] };
   private driftSamples: number[] = [];
   private onError: (msg: string) => void;
   /** GPU effects pass; null when WebGL2 is unavailable (effects then preview untouched). */
@@ -144,7 +158,7 @@ export class PreviewEngine {
   }
 
   resetStats(): void {
-    this.stats = { maxDriftSec: 0, p95DriftSec: 0, samples: 0, playedFrames: 0, playedWallSec: 0 };
+    this.stats = { maxDriftSec: 0, p95DriftSec: 0, samples: 0, playedFrames: 0, playedWallSec: 0, blankFrames: 0, heldFrames: 0, blanks: [] };
     this.driftSamples = [];
   }
 
@@ -438,6 +452,7 @@ export class PreviewEngine {
   private stopLoop() {
     this.startToken++;
     cancelAnimationFrame(this.raf);
+    this.prerolled.clear();
   }
 
   pause(): void {
@@ -494,6 +509,7 @@ export class PreviewEngine {
       const el = e.el;
       const rate = layer.rate;
       if (isActive(layer, f)) {
+        this.prerolled.delete(key);
         if (isFrozenAt(layer, f)) {
           this.park(el, this.stillTime(layer, f));
           this.setGain(e, 0);
@@ -528,16 +544,21 @@ export class PreviewEngine {
         const startsIn = (layer.startTicks - f) / comp.fps;
         const startsStill = isFrozenAt(layer, layer.startTicks);
         const t0 = startsStill ? this.stillTime(layer, layer.startTicks) : layer.srcStartSec;
-        if (startsIn > 0 && startsIn <= this.startLatency && !startsStill) {
+        // Once started early it keeps running: the start-up estimate moves as plays are measured, and
+        // pausing it again would restart it at the cut with a seek, leaving no picture for a moment.
+        const rolling = this.prerolled.has(key) && startsIn > 0 && startsIn < 1.0;
+        if (!startsStill && startsIn > 0 && (startsIn <= this.startLatency || rolling)) {
           // Start the element just early enough that it is really playing when its clip begins.
-          if (el.paused && el.readyState >= 2) {
+          if (!rolling && el.paused && el.readyState >= 2) {
             this.setGain(e, 0);
             el.playbackRate = clampRate(rate);
             if (Math.abs(el.currentTime - t0) > 0.02) el.currentTime = t0;
             this.settleUntil.set(key, nowSec + startsIn + SETTLE_SEC);
+            this.prerolled.add(key);
             this.playMeasured(el);
           }
         } else {
+          this.prerolled.delete(key);
           if (!el.paused) el.pause();
           // Park upcoming clips on their first frame shortly before they start.
           if (startsIn > 0 && startsIn < 1.0 && Math.abs(el.currentTime - t0) > 0.05 && !el.seeking) el.currentTime = t0;
@@ -554,12 +575,24 @@ export class PreviewEngine {
     const comp = this.comp;
     const ctx = this.ctx;
     if (!comp) return;
+    const f = Math.floor(this.frame);
+    // A clip whose video is still moving to its frame has no picture to give. Keep the last picture
+    // on screen for a moment rather than letting the background show through (a flash at a cut).
+    const size = `${this.canvas.width}x${this.canvas.height}`;
+    if (this.drawnSize === size && this.waitingForPicture(f)) {
+      const now = performance.now();
+      this.holdSince ??= now;
+      if (now - this.holdSince < HOLD_MAX_MS) {
+        if (this.playing) this.stats.heldFrames++;
+        return;
+      }
+    } else this.holdSince = null;
+    this.drawnSize = size;
     const s = this.canvas.width / comp.width;
     ctx.setTransform(s, 0, 0, s, 0, 0);
     ctx.globalAlpha = 1;
     ctx.fillStyle = comp.background;
     ctx.fillRect(0, 0, comp.width, comp.height);
-    const f = Math.floor(this.frame);
     const W = comp.width;
     const H = comp.height;
     for (const layer of comp.video) {
@@ -607,7 +640,13 @@ export class PreviewEngine {
       }
       const el = entry.el as HTMLVideoElement | HTMLImageElement;
       const nat = naturalSize(el);
-      if (!nat) continue;
+      if (!nat) {
+        if (this.playing && el instanceof HTMLVideoElement) {
+          this.stats.blankFrames++;
+          if (this.stats.blanks.length < 60) this.stats.blanks.push({ frame: f, clipId: layer.clipId, readyState: el.readyState, seeking: el.seeking, paused: el.paused, currentTime: el.currentTime });
+        }
+        continue;
+      }
       // Crop is in source pixels; proxies are smaller, so scale the crop to the element's pixels.
       const kx = nat.w / Math.max(1, src.width);
       const ky = nat.h / Math.max(1, src.height);
@@ -698,6 +737,18 @@ export class PreviewEngine {
       }
       drawOverlay(ctx, o, cached.layout, f - o.startTicks);
     }
+  }
+
+  /** A visible clip at frame `f` whose picture should come but isn't ready yet. */
+  private waitingForPicture(f: number): boolean {
+    for (const layer of this.comp!.video) {
+      if ((layer.kind !== 'video' && layer.kind !== 'image') || !isActive(layer, f) || videoAlpha(layer, f) <= 0) continue;
+      const src = this.sources.get(layer.assetId);
+      if (!src || src.offline || !src.url || (layer.reversed && !src.reversedUrl)) continue;
+      const entry = this.entryFor(layer);
+      if (entry && !entry.failed && !naturalSize(entry.el as HTMLVideoElement | HTMLImageElement)) return true;
+    }
+    return false;
   }
 
   private entryFor(layer: VideoLayer): Entry | undefined {

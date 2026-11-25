@@ -243,6 +243,36 @@ async function main() {
       await wait(300);
       return { added: D().assets.length - before, clips: D().clips.length - clips };`);
     log('A file dropped off the timeline is only imported', r8.added === 1 && r8.clips === 0, r8);
+
+    // ── 9. Lined-up clips play across their cut with a picture on every frame. The next clip is
+    // started a moment early; when the start-up estimate then shrank, it used to be paused and
+    // restarted at the cut with a seek, and on large footage the background showed through (a gray
+    // flash). Small sample files seek too fast to show it, so the check also watches the next clip's
+    // video: once started early it must not be paused again before its cut. A high starting
+    // estimate makes it shrink during the play.
+    const r9 = await app.evaluate(`${C}
+      const e = c.engine(); const res = [];
+      const url = e.sources.get(${JSON.stringify(base.pulseId)}).url;
+      const proto = HTMLMediaElement.prototype; const play = proto.play, pause = proto.pause; let events = [];
+      proto.play = function () { if (this.src === url) events.push({ what: 'play', f: e.currentFrame }); return play.call(this); };
+      proto.pause = function () { if (this.src === url && !this.paused) events.push({ what: 'pause', f: e.currentFrame }); return pause.call(this); };
+      try {
+        A.select(null);
+        for (let i = 0; i < 4; i++) {
+          e.pause(); A.seek(${H} - 30); await wait(1000);
+          events = []; e.resetStats(); e.startLatency = 0.3; e.play(); await wait(1800); e.pause();
+          const before = events.filter(x => x.f < ${H});
+          const started = before.findIndex(x => x.what === 'play');
+          const s = e.getStats();
+          res.push({ blank: s.blankFrames, held: s.heldFrames, restarts: started < 0 ? 0 : before.slice(started).filter(x => x.what === 'pause').length, earlyStart: started >= 0 });
+        }
+      } finally { proto.play = play; proto.pause = pause; }
+      return res;`);
+    log(
+      'Lined-up clips play across the cut with a picture on every frame; the next clip, started early, keeps running into its cut',
+      r9.every((x) => x.blank === 0 && x.restarts === 0) && r9.some((x) => x.earlyStart),
+      r9,
+    );
   } finally {
     await app.close();
   }

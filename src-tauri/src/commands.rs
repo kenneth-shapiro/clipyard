@@ -434,7 +434,9 @@ pub fn load_project_file(path: String) -> Result<String, CoreError> {
 }
 
 fn autosave_path(app: &AppHandle) -> Result<PathBuf, CoreError> {
-    Ok(data_dir(app)?.join("autosave.clipyard"))
+    // The test build recovers (and clears) its own file, never the user's.
+    let name = if cfg!(feature = "test-hooks") { "autosave-test.clipyard" } else { "autosave.clipyard" };
+    Ok(data_dir(app)?.join(name))
 }
 
 #[tauri::command]
