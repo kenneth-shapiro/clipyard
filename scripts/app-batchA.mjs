@@ -135,7 +135,7 @@ async function main() {
     // ── Build: animated meadow over a blurred background; graded harbor with a keyed, masked
     // green-screen clip above it; an animated pulse that wipes in; music with a volume curve.
     const ids = await app.evaluate(`${C}
-      c.store.set({ recovery: null });
+      c.store.set({ recovery: null }); localStorage.setItem("clipyard.projectsFolder", ${JSON.stringify(join(work, "projects"))});
       await A.newProject({ name: 'Batch A', aspect: '9:16', resolution: '720p', fps: 30 });
       const [meadowId, harborId, pulseId, greenId, musicId] = await A.importPaths(${JSON.stringify([meadow, harbor, pulse, green, music])});
       A.addAssetToTimeline(meadowId); const a = D().clips.find(x => x.assetId === meadowId).id;

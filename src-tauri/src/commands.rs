@@ -433,6 +433,30 @@ pub fn load_project_file(path: String) -> Result<String, CoreError> {
     project_io::read_text_limited(Path::new(&path), MAX_PROJECT_BYTES, "open the project")
 }
 
+/// Where new projects go unless the user picks another folder: `Videos\Clipyard Projects`
+/// (Documents, then the home folder, when there's no Videos folder). The test build keeps its
+/// projects in its own data folder so test runs never fill the user's Videos folder.
+#[tauri::command]
+pub fn default_projects_folder(app: AppHandle) -> Result<String, CoreError> {
+    if cfg!(feature = "test-hooks") {
+        return Ok(data_dir(&app)?.join("test-projects").to_string_lossy().into_owned());
+    }
+    let p = app.path();
+    let base = p
+        .video_dir()
+        .or_else(|_| p.document_dir())
+        .or_else(|_| p.home_dir())
+        .map_err(|e| CoreError::Io(format!("Couldn't find a folder for projects: {e}")))?;
+    Ok(base.join("Clipyard Projects").to_string_lossy().into_owned())
+}
+
+/// Make a new folder for a project in `root` and return the project file's path inside it.
+#[tauri::command]
+pub fn create_project_folder(root: String, name: String) -> Result<String, CoreError> {
+    let path = project_io::create_project_folder(Path::new(&root), &name)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn autosave_path(app: &AppHandle) -> Result<PathBuf, CoreError> {
     // The test build recovers (and clears) its own file, never the user's.
     let name = if cfg!(feature = "test-hooks") { "autosave-test.clipyard" } else { "autosave.clipyard" };
@@ -662,5 +686,16 @@ pub fn open_output(app: AppHandle, state: State<'_, AppState>, path: String) -> 
 #[tauri::command]
 pub fn reveal_output(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<(), CoreError> {
     let p = exported(&state, &path)?;
+    app.opener().reveal_item_in_dir(p).map_err(|e| CoreError::Io(format!("Couldn't open the folder: {e}")))
+}
+
+/// Show a project file in File Explorer (only `.clipyard` files that exist).
+#[tauri::command]
+pub fn reveal_project(app: AppHandle, path: String) -> Result<(), CoreError> {
+    require_ext(&path, &["clipyard"])?;
+    let p = PathBuf::from(&path);
+    if !p.is_file() {
+        return Err(CoreError::NotFound("The project file isn't there any more.".into()));
+    }
     app.opener().reveal_item_in_dir(p).map_err(|e| CoreError::Io(format!("Couldn't open the folder: {e}")))
 }

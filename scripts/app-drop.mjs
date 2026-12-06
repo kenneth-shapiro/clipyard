@@ -115,7 +115,7 @@ async function main() {
   try {
     // ── Main track: harbor | pulse. Meadow stays on the computer for the file-drop checks.
     const base = await app.evaluate(`${C}
-      c.store.set({ recovery: null });
+      c.store.set({ recovery: null }); localStorage.setItem("clipyard.projectsFolder", ${JSON.stringify(join(work, "projects"))});
       await A.newProject({ name: 'Drops', aspect: '16:9', resolution: '720p', fps: 30 });
       const [harborId, pulseId, musicId] = await A.importPaths(${JSON.stringify([harbor, pulse, music])});
       A.addAssetToTimeline(harborId); A.addAssetToTimeline(pulseId);

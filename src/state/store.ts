@@ -42,7 +42,7 @@ import type { LutTable } from '../render/effectsGL';
 import { rasterizeMask } from '../render/maskRaster';
 import type { PreviewEngine } from '../render/previewEngine';
 import { rasterizeTextForExport } from '../render/textExport';
-import { loadLookPresets, loadLutLibrary, saveLookPresets, saveLutLibrary, type LookPreset } from '../ui/prefs';
+import { loadLookPresets, loadLutLibrary, loadProjectsFolder, saveLookPresets, saveLutLibrary, type LookPreset } from '../ui/prefs';
 
 // ───────────────────────────── tiny store ─────────────────────────────
 
@@ -404,28 +404,81 @@ export function scheduleAutosave() {
   autosaveTimer = window.setTimeout(() => void runAutosave(), 1200);
 }
 
-async function runAutosave() {
+/**
+ * Keep edits safe without the user pressing Save. A project with a file (every new project gets
+ * one in its own folder) is saved straight into that file. One without a file (the sample, or a
+ * project whose file couldn't be written) goes to the recovery file, offered on the start screen.
+ * Runs one at a time, each writing the latest state, so an older edit never lands after a newer one.
+ */
+let autosaveChain: Promise<void> = Promise.resolve();
+function runAutosave(): Promise<void> {
+  autosaveChain = autosaveChain.then(autosaveNow, autosaveNow);
+  return autosaveChain;
+}
+
+async function autosaveNow() {
   const s = store.get();
   const d = docOf(s);
   if (!d) return;
-  try {
-    if (!isDirty(s)) {
-      await backend.clearAutosave();
-    } else {
-      const payload = JSON.stringify({
-        format: AUTOSAVE_FORMAT,
-        version: 1,
-        savedAt: new Date().toISOString(),
-        projectPath: s.projectPath,
-        name: d.project.name,
-        project: serializeProject(d, s.projectPath),
-      });
-      await backend.writeAutosave(payload);
+  const path = s.projectPath;
+  if (isDirty(s) && path) {
+    try {
+      await backend.saveProject(path, serializeProject(d, path));
+      const now = store.get();
+      if (now.history && now.projectPath === path) store.set({ savedRev: revOf(d), autosaveError: null });
+      await clearRecoveryFile();
+      return;
+    } catch (e) {
+      try {
+        await writeRecoveryFile(d, path);
+        store.set({
+          autosaveError: `Couldn't save to “${baseName(path)}”: ${errorMessage(e)} Your edits are kept in a recovery copy — use Save as (Ctrl+Shift+S) to save them somewhere else.`,
+        });
+      } catch {
+        store.set({ autosaveError: `Autosave failed: ${errorMessage(e)} Your edits are still open — save the project to keep them.` });
+      }
+      return;
     }
+  }
+  try {
+    if (!isDirty(s)) await clearRecoveryFile();
+    else await writeRecoveryFile(d, path);
     if (store.get().autosaveError) store.set({ autosaveError: null });
   } catch (e) {
     store.set({ autosaveError: `Autosave failed: ${errorMessage(e)} Your edits are still open — save the project to keep them.` });
   }
+}
+
+function writeRecoveryFile(d: ProjectDoc, projectPath: string | null) {
+  return backend.writeAutosave(
+    JSON.stringify({
+      format: AUTOSAVE_FORMAT,
+      version: 1,
+      savedAt: new Date().toISOString(),
+      projectPath,
+      name: d.project.name,
+      project: serializeProject(d, projectPath),
+    }),
+  );
+}
+
+/**
+ * Delete the recovery file, unless the start screen is still offering it: edits from a crash
+ * that the user hasn't restored or discarded must survive starting, opening or closing projects.
+ */
+async function clearRecoveryFile() {
+  if (store.get().recovery) return;
+  await backend.clearAutosave().catch(() => {});
+}
+
+/** Save now instead of when the autosave timer fires. True when nothing is left unsaved. */
+async function flushAutosave(): Promise<boolean> {
+  const s = store.get();
+  if (!isDirty(s)) return true;
+  if (!s.projectPath || !isDesktop()) return false;
+  window.clearTimeout(autosaveTimer);
+  await runAutosave();
+  return !isDirty(store.get());
 }
 
 export async function checkRecovery() {
@@ -447,7 +500,8 @@ export async function restoreRecovery() {
     const { doc } = parseProject(r.text);
     await openDoc(doc, r.projectPath, { dirty: true });
     store.set({ recovery: null });
-    toast('success', 'Unsaved changes restored. Save the project to keep them.');
+    // A project with a file gets the restored edits saved into it by autosave.
+    toast('success', r.projectPath ? `Unsaved changes restored into “${baseName(r.projectPath)}”.` : 'Unsaved changes restored. Save the project to keep them.');
   } catch (e) {
     toast('error', `The recovery file couldn't be restored: ${errorMessage(e)}`);
   }
@@ -502,8 +556,9 @@ function statusFor(): AssetStatus {
 }
 
 async function confirmDiscard(action: string): Promise<boolean> {
+  // A project with a file saves its last edits now rather than asking.
+  if (await flushAutosave()) return true;
   const s = store.get();
-  if (!isDirty(s)) return true;
   return backend.confirm(`“${docOf(s)?.project.name}” has unsaved changes. ${action} without saving?`, {
     title: 'Unsaved changes',
     okLabel: 'Discard changes',
@@ -621,10 +676,46 @@ store.subscribe(() => {
   }
 });
 
-export async function newProject(opts: NewProjectOptions) {
-  if (!(await confirmDiscard('Start a new project'))) return;
-  await openDoc(createDoc(opts), null);
-  void backend.clearAutosave().catch(() => {});
+/** The folder new projects are created in: the one the user picked, else Videos\Clipyard Projects. */
+export async function projectsFolder(): Promise<string> {
+  return loadProjectsFolder() ?? (await backend.defaultProjectsFolder());
+}
+
+/**
+ * Start a project. On the desktop it gets its own folder, `<projects folder>\<name>`, and is saved
+ * there at once, so it's never "not saved yet": autosave keeps the file current from then on.
+ * Returns false when nothing was started (the user kept their edits, or the folder couldn't be made).
+ */
+export async function newProject(opts: NewProjectOptions, folder?: string | null): Promise<boolean> {
+  if (!(await confirmDiscard('Start a new project'))) return false;
+  const doc = createDoc(opts);
+  if (!isDesktop()) {
+    await openDoc(doc, null);
+    return true;
+  }
+  let path: string;
+  try {
+    path = await backend.createProjectFolder(folder ?? (await projectsFolder()), opts.name);
+    await backend.saveProject(path, serializeProject(doc, path));
+  } catch (e) {
+    toast('error', `Couldn't create the project: ${errorMessage(e)} Pick another folder under “Save in”.`);
+    return false;
+  }
+  await openDoc(doc, path);
+  addRecent(path, doc.project.name);
+  void clearRecoveryFile();
+  return true;
+}
+
+/** Show the open project's file in File Explorer. */
+export async function revealProject() {
+  const path = store.get().projectPath;
+  if (!path) return;
+  try {
+    await backend.revealProject(path);
+  } catch (e) {
+    toast('error', errorMessage(e));
+  }
 }
 
 export async function openProjectDialog() {
@@ -640,7 +731,7 @@ export async function openProjectPath(path: string) {
     const { doc, warnings } = parseProject(text);
     await openDoc(doc, path);
     addRecent(path, doc.project.name);
-    void backend.clearAutosave().catch(() => {});
+    void clearRecoveryFile();
     warnings.forEach((w) => toast('info', w));
   } catch (e) {
     if (errorKind(e) === 'notFound') forgetRecent(path);
@@ -676,7 +767,7 @@ async function writeProject(path: string): Promise<boolean> {
     await backend.saveProject(path, serializeProject(d, path));
     store.set({ projectPath: path, savedRev: revOf(d), autosaveError: null });
     addRecent(path, d.project.name);
-    void backend.clearAutosave().catch(() => {});
+    void clearRecoveryFile();
     toast('success', `Saved “${baseName(path)}”.`);
     return true;
   } catch (e) {
@@ -688,7 +779,7 @@ async function writeProject(path: string): Promise<boolean> {
 export async function closeProject() {
   if (!(await confirmDiscard('Close the project'))) return;
   engine?.pause();
-  void backend.clearAutosave().catch(() => {});
+  void clearRecoveryFile();
   store.set({ screen: 'welcome', history: null, projectPath: null, selection: null, assetStatus: {}, exportOpen: false, export: idleExport });
   playheadStore.set({ frame: 0 });
 }
@@ -700,8 +791,9 @@ export async function handleWindowClose(): Promise<boolean> {
     if (!ok) return false;
     await cancelExport();
   }
-  if (!isDirty(s)) {
-    await backend.clearAutosave().catch(() => {});
+  // A project with a file saves its last edits now; only one without a file needs asking.
+  if (await flushAutosave()) {
+    if (s.history) await clearRecoveryFile();
     return true;
   }
   const ok = await backend.confirm(`“${docOf(s)?.project.name}” has unsaved changes. Close without saving?`, {
@@ -709,7 +801,7 @@ export async function handleWindowClose(): Promise<boolean> {
     okLabel: 'Close without saving',
     cancelLabel: 'Keep editing',
   });
-  if (ok) await backend.clearAutosave().catch(() => {});
+  if (ok) await clearRecoveryFile();
   return ok;
 }
 
@@ -2286,6 +2378,8 @@ function exposeTestHooks() {
     },
     lutTables,
     engine: () => engine,
+    /** What closing the window would do (true = it may close); doesn't close it. */
+    handleWindowClose,
     isDirty: () => isDirty(store.get()),
     serialize: () => {
       const s = store.get();

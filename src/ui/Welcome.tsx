@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { dimensionsFor, resolutionOptions, type ResolutionPreset } from '../model/doc';
 import { SUPPORTED_FPS } from '../model/ticks';
 import type { AspectPreset } from '../model/types';
+import { backend, isDesktop } from '../platform/backend';
 import {
   checkFfmpeg,
   discardRecovery,
@@ -11,6 +12,7 @@ import {
   newProject,
   openProjectDialog,
   openProjectPath,
+  projectsFolder,
   recentProjects,
   restoreRecovery,
   useEditor,
@@ -19,6 +21,7 @@ import { AspectPicker } from './AspectPicker';
 import { Segmented } from './fields';
 import { IconFolder, IconSparkle, IconWarning } from './icons';
 import { LogoMark } from './Logo';
+import { saveProjectsFolder } from './prefs';
 
 export function Welcome() {
   const ffmpeg = useEditor((s) => s.ffmpeg);
@@ -31,8 +34,26 @@ export function Welcome() {
   const size = dimensionsFor(aspect, resolution);
   const [nameError, setNameError] = useState<string | null>(null);
   const [recents, setRecents] = useState(recentProjects());
+  // Where the project's folder is made (desktop only): the last folder picked, else Videos\Clipyard Projects.
+  const [folder, setFolder] = useState<string | null>(null);
+  const [folderError, setFolderError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isDesktop()) return;
+    projectsFolder()
+      .then((f) => setFolder((cur) => cur ?? f))
+      .catch(() => setFolder((cur) => cur ?? ''));
+  }, []);
 
-  const create = () => {
+  const chooseFolder = async () => {
+    const f = await backend.pickFolder('Save new projects in', folder || undefined);
+    if (f) {
+      setFolder(f);
+      setFolderError(null);
+      saveProjectsFolder(f);
+    }
+  };
+
+  const create = async () => {
     if (!name.trim()) {
       setNameError('Give the project a name.');
       return;
@@ -41,7 +62,12 @@ export function Welcome() {
       setNameError('Keep the name under 120 characters.');
       return;
     }
-    void newProject({ name, aspect, resolution, fps });
+    const dir = folder?.trim() ?? null;
+    if (isDesktop() && !dir) {
+      setFolderError('Choose a folder for your projects.');
+      return;
+    }
+    if (await newProject({ name, aspect, resolution, fps }, dir) && dir) saveProjectsFolder(dir);
   };
 
   return (
@@ -82,7 +108,7 @@ export function Welcome() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              create();
+              void create();
             }}
           >
             <div className={`field${nameError ? ' has-error' : ''}`}>
@@ -128,6 +154,34 @@ export function Welcome() {
             <p className="field-hint">
               {size.width}×{size.height} canvas. Timing is stored in whole frames at this rate; the frame rate can't be changed later.
             </p>
+            {folder !== null && (
+              <div className={`field${folderError ? ' has-error' : ''}`}>
+                <label htmlFor="np-folder">Save in</label>
+                <div className="path-row">
+                  <input
+                    id="np-folder"
+                    value={folder}
+                    placeholder="Choose a folder"
+                    spellCheck={false}
+                    aria-invalid={!!folderError}
+                    onChange={(e) => {
+                      setFolder(e.target.value);
+                      setFolderError(null);
+                    }}
+                  />
+                  <button type="button" className="icon-btn" onClick={() => void chooseFolder()} aria-label="Choose where new projects are saved" title="Choose folder">
+                    <IconFolder size={16} />
+                  </button>
+                </div>
+                {folderError ? (
+                  <p className="field-error" role="alert">
+                    {folderError}
+                  </p>
+                ) : (
+                  <p className="field-hint">The project gets its own folder here and saves itself as you edit.</p>
+                )}
+              </div>
+            )}
             <button className="btn primary wide" type="submit" disabled={!!busy}>
               Create project
             </button>

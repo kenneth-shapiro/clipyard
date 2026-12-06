@@ -38,6 +38,49 @@ pub fn write_atomic(path: &Path, bytes: &[u8], action: &str) -> CoreResult<()> {
     Ok(())
 }
 
+/// A Windows-safe folder and file name for a project called `name`: characters Windows forbids
+/// become `_`, trailing dots and spaces go, device names (CON, NUL, COM1…) get a leading `_`, and
+/// the result is at most 80 characters.
+pub fn project_folder_name(name: &str) -> String {
+    let cleaned: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
+    let mut s: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    s = s.chars().take(80).collect();
+    let s = s.trim_end_matches(['.', ' ']).trim_start().to_string();
+    if s.is_empty() {
+        return "Untitled project".into();
+    }
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        format!("_{s}")
+    } else {
+        s
+    }
+}
+
+/// Make a new folder for a project inside `root` (created if needed) and return the path of the
+/// project file to save in it: `root/<name>/<name>.clipyard`. An existing folder is never reused;
+/// the next free name gets a number, as in `Trip (2)`.
+pub fn create_project_folder(root: &Path, name: &str) -> CoreResult<std::path::PathBuf> {
+    let action = "create the project folder";
+    if !root.is_absolute() {
+        return Err(CoreError::Invalid(format!("Couldn't {action}: choose a full folder path.")));
+    }
+    std::fs::create_dir_all(root).map_err(|e| CoreError::from_io(&e, action))?;
+    let base = project_folder_name(name);
+    for n in 1..1000 {
+        let folder = if n == 1 { base.clone() } else { format!("{base} ({n})") };
+        let dir = root.join(&folder);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir.join(format!("{folder}.clipyard"))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CoreError::from_io(&e, action)),
+        }
+    }
+    Err(CoreError::Invalid(format!("Couldn't {action}: too many projects named “{base}” in {}.", root.display())))
+}
+
 /// Read a UTF-8 text file, refusing anything larger than `max_bytes`.
 pub fn read_text_limited(path: &Path, max_bytes: u64, action: &str) -> CoreResult<String> {
     let f = File::open(path).map_err(|e| CoreError::from_io(&e, action))?;
@@ -74,5 +117,33 @@ mod tests {
         let big = read_text_limited(&p, 1, "open").unwrap_err();
         assert_eq!(big.kind(), "invalid");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn project_folder_names_are_windows_safe() {
+        assert_eq!(project_folder_name("My first reel"), "My first reel");
+        assert_eq!(project_folder_name("Trip: day 1/2?"), "Trip_ day 1_2_");
+        assert_eq!(project_folder_name("  spaced   out  "), "spaced out");
+        assert_eq!(project_folder_name("ends with dots..."), "ends with dots");
+        assert_eq!(project_folder_name("   "), "Untitled project");
+        assert_eq!(project_folder_name("..."), "Untitled project");
+        assert_eq!(project_folder_name("con"), "_con");
+        assert_eq!(project_folder_name("COM3.final"), "_COM3.final");
+        assert_eq!(project_folder_name("Combo"), "Combo");
+        assert_eq!(project_folder_name(&"x".repeat(200)).chars().count(), 80);
+    }
+
+    #[test]
+    fn project_folders_never_reuse_an_existing_folder() {
+        let root = std::env::temp_dir().join(format!("clipyard-projects-{}", std::process::id())).join("nested root");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        let a = create_project_folder(&root, "Trip").unwrap();
+        assert_eq!(a, root.join("Trip").join("Trip.clipyard"));
+        assert!(root.join("Trip").is_dir());
+        let b = create_project_folder(&root, "Trip").unwrap();
+        assert_eq!(b, root.join("Trip (2)").join("Trip (2).clipyard"));
+        write_atomic(&b, b"{}", "save").unwrap();
+        assert_eq!(create_project_folder(Path::new("relative"), "x").unwrap_err().kind(), "invalid");
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 }

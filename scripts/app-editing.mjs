@@ -95,7 +95,7 @@ async function main() {
   try {
     // ── Build: pulse at 2× (sound detached), harbor reversed + rotated, meadow with a freeze frame.
     const built = await app.evaluate(`${C}
-      c.store.set({ recovery: null });
+      c.store.set({ recovery: null }); localStorage.setItem("clipyard.projectsFolder", ${JSON.stringify(join(work, "projects"))});
       await A.newProject({ name: 'Tier 1', aspect: '9:16', resolution: '720p', fps: 30 });
       const [pulseId, harborId, meadowId, musicId] = await A.importPaths(${JSON.stringify([pulse, harbor, meadow, music])});
       A.addAssetToTimeline(pulseId); const a = D().clips.find(x => x.assetId === pulseId).id;

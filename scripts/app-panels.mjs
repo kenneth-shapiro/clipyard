@@ -155,7 +155,7 @@ async function main() {
 
     // ── Build: meadow | harbor | pulse on the main track, music, two captions.
     const ids = await app.evaluate(`${C}
-      c.store.set({ recovery: null });
+      c.store.set({ recovery: null }); localStorage.setItem("clipyard.projectsFolder", ${JSON.stringify(join(work, "projects"))});
       try { localStorage.removeItem('clipyard.lookPresets'); localStorage.removeItem('clipyard.lutLibrary'); } catch {}
       c.store.set({ presets: [], lutLibrary: [] });
       await A.newProject({ name: 'Panels', aspect: '9:16', resolution: '720p', fps: 30 });

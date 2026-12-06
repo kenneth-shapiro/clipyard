@@ -26,7 +26,7 @@ other video editor.
 | Text | CapCut's Text panel and inspector: **style tiles** add text with a look; **Text › Basic** has the font (installed fonts, checked on this computer), size, **bold / underline / italic**, **case** (TT / tt / Tt), colour, **character and line spacing**, alignment, **preset styles** (None plus 12) and your own (**Save as preset**), and the tick-box sections **Blend** (opacity), **Stroke**, **Background** (colour, opacity, roundness, padding) and **Shadow** (colour, opacity, blur, distance, angle), in CapCut's order. **Text › Animation**: **In** (fade, zoom in/out, pop, slide from each side, rise, drop, spin, swing, shake, **typewriter**, **word by word**), **Out** (the same backwards: fade, shrink, grow, slide away, sink, lift off, spin, swing, shake, erase, words away) and **Loop** (pulse, heartbeat, float, bounce, sway, wobble, shake, blink, spin) with a length / speed slider. One renderer draws text for the preview and the export; movement uses the same keyframes on both sides, and changing text (typewriter, word highlight) is exported as a sheet of states switched at exact frames. |
 | Captions & sound | **Auto captions** (CapCut's): recognises the speech on the timeline **on this computer** with whisper.cpp (a one-time, checksum-checked download of the engine, a voice-activity model and a speech model — Fast 57 MB, Balanced 181 MB (default) or Most accurate 547 MB), with spoken language (or detect), caption length (short / medium / sentences), **Identify filler words** (leaves um, uh… out), Delete current captions, and names/words to expect; then **Generate**. **Caption templates**: 12 ready-made looks, most with the word highlight built in (yellow word, purple box, boxed…), applied to every caption in one click. Each word is timed (to within about a quarter of a second): the **word highlight** lights up the spoken word in a colour or on a box, and the timings follow trims and edits. Captions share the full text style (**Apply to all captions**, or untick it to change one caption) and In / Out / Loop animations. SRT import (tolerant, markup-stripped, untrusted text drawn not interpreted), editable wording/timing in the inspector or on the timeline, burn-in toggle, SRT export. **Detach a video's sound** onto an audio track (and re-attach it); volume in dB from silent to **+12 dB**, set in the inspector or by **dragging the volume line** on the clip in the timeline (video clips show their waveform under the filmstrip, sound clips across the clip; waveforms rise from the bottom like CapCut's, scaled so each file's loudest moment fills them, and shrink or grow with the volume; the level shows in dB while dragging, snaps to 0 dB, and follows keyframes and fades); **loudness normalisation** to −14 LUFS; **noise reduction** (light/medium/strong, previewed from a cleaned-up copy); fade in/out; "End with the video". |
 | Export | One dialog with a **name and folder** and four parts you can tick together: **Video** (MP4 in H.264 or HEVC; **720p, 1080p, 2K or 4K**, rendered at that size so text stays sharp; 24/25/30/50/60 fps; bit rate Recommended / Higher / Lower / Custom), **Audio** (MP3, WAV or M4A), **GIF** (small/medium/large at 10/15/20 fps) and **Captions** (.srt) — with a **size estimate**. Under Advanced: the encoder — CPU (x264/x265) or the **graphics card** (NVIDIA NVENC, AMD AMF, Intel Quick Sync; Clipyard test-encodes once to see which actually work; "Automatic" picks a working one) — and **export just part of the timeline**. Every export has progress, ETA, cancellation, disk-space pre-check, temp-file-then-rename (no half-written files), error classification with recovery hints, and automatic read-back verification (frames, video/audio duration, size, fps) shown next to the project's values. "Play in system player" and "Show in folder" open the result outside Clipyard. |
-| Persistence | Versioned `.clipyard` JSON project (references only — absolute + relative path + hash, never media bytes); atomic saves; autosave/crash recovery; missing-media detection on open (auto-finds media moved next to the project), relink with content-hash check; export blocked while media is offline; thumbnails, filmstrips and waveforms rebuilt automatically when the cache was cleared or the project came from another computer; recent projects. |
+| Persistence | Versioned `.clipyard` JSON project (references only — absolute + relative path + hash, never media bytes); every new project gets its own folder (`Videos\Clipyard Projects\<name>` by default, changeable under **Save in**) and is saved there at once; edits save themselves into the project file a moment later (the top bar shows Saving… / Saved, click it to show the file), so leaving or closing never asks about unsaved changes; atomic saves; crash recovery for a project without a file (the sample), and a recovery offer survives starting or closing other projects; missing-media detection on open (auto-finds media moved next to the project), relink with content-hash check; export blocked while media is offline; thumbnails, filmstrips and waveforms rebuilt automatically when the cache was cleared or the project came from another computer; recent projects. |
 | Sample content | "Open sample project" synthesises original footage, music and captions locally with FFmpeg test sources into its own folder (`%APPDATA%\app.clipyard.editor\samples`). The sample project is badged and kept apart from user projects. |
 
 Not included (yet): automatic background removal (without a green screen), text templates and bubbles, translated captions; cloud sharing, licensed music and templates, advanced colour grading (wheels, curves, scopes) and mobile editing are out of scope.
@@ -34,15 +34,17 @@ Not included (yet): automatic background removal (without a green screen), text 
 ## Requirements
 
 - Windows 10/11 (x64) with the Microsoft Edge **WebView2** runtime (preinstalled on Windows 11).
-- **FFmpeg** (external, not bundled): `ffmpeg.exe` and `ffprobe.exe`. Recommended:
+- **FFmpeg**: `ffmpeg.exe` and `ffprobe.exe`. The Windows installer ships them; the bare
+  `Clipyard.exe` needs them installed. Recommended:
 
   ```powershell
   winget install Gyan.FFmpeg.Essentials
   ```
 
   Clipyard searches, in order: a path you pick on the start screen ("Locate ffmpeg.exe…", saved in
-  `%APPDATA%\app.clipyard.editor\settings.json`), the `CLIPYARD_FFMPEG` environment variable, `PATH`,
-  and the winget install folders.
+  `%APPDATA%\app.clipyard.editor\settings.json`), the `CLIPYARD_FFMPEG` environment variable, the
+  `ffmpeg` folder next to `Clipyard.exe` (where the installer puts it), `PATH`, and the winget install
+  folders.
 - **Auto captions** download their speech recognition the first time you use them (from the Captions
   panel): whisper.cpp's Windows build from its GitHub releases and the models from its Hugging Face
   page, each pinned to a SHA-256 and checked before use, into `%LOCALAPPDATA%\app.clipyard.editor\speech`.
@@ -85,7 +87,12 @@ rebuild with `npm run app:build` before shipping:
 npm run app:build:test
 ```
 
-Windows installer (NSIS; downloads the NSIS tooling on first run):
+Windows installer with FFmpeg bundled — one file to share, written to
+`<target>\release\bundle\nsis\Clipyard_<version>_x64-setup.exe` (about 57 MB). It first copies this PC's
+FFmpeg and its GPL license into `src-tauri/ffmpeg/` (git-ignored; set `CLIPYARD_FFMPEG` to pick a
+different copy), then builds the NSIS installer (downloads the NSIS tooling on first run). It installs
+per user, with no admin prompt, into `%LOCALAPPDATA%\Clipyard`, adds a Start-menu shortcut and an
+uninstaller. It is unsigned, so SmartScreen asks for **More info → Run anyway** the first time:
 
 ```powershell
 npm run app:bundle
@@ -226,7 +233,9 @@ passing on the test build) on this machine (Windows 11, FFmpeg 9.0.2):
 | Truncated source | export completes but surfaces FFmpeg's decode warnings in the result |
 | Missing source | detected on reopen, export blocked, relink to the moved file (hash verified) |
 | Storage exhaustion (simulated) | export refuses before writing; save fails, edits stay open and marked unsaved; previous project file intact |
-| Crash recovery | edits made, app killed after autosave, relaunched: the start screen offers the edits back and restoring them gives the same timeline, marked unsaved |
+| Project folders and autosave | a new project makes `<projects folder>\<name>\<name>.clipyard` at once; edits land in that file about a second later with no Save; going Home right after an edit saves it without a prompt; a taken name gets `<name> (2)` |
+| Crash after editing a project with a file | app killed after autosave, relaunched: reopening the project has every edit and nothing needs recovering |
+| Crash recovery (project with no file) | app killed after autosave, relaunched: the start screen offers the edits back and restoring them gives the same timeline, marked unsaved; the offer survives starting and closing another project and closing the window |
 | Reload recovery | reloading the window mid-edit offers the unsaved edits back the same way |
 | Thumbnail cache cleared | reopening rebuilds every poster, filmstrip and waveform; they display, with no undo step and no unsaved-changes mark |
 | Release build | `npm run app:build` output has no `window.__clipyard`, reports no test hooks, and saves normally even with `CLIPYARD_SIMULATE_DISK_FULL=1` set |

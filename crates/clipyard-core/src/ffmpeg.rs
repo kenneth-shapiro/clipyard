@@ -1,11 +1,12 @@
 //! Locating and describing the external FFmpeg installation.
 //!
-//! Clipyard does not bundle codecs. It drives a user-installed `ffmpeg`/`ffprobe` (e.g. the
-//! gyan.dev Windows builds via `winget install Gyan.FFmpeg.Essentials`). Search order:
+//! Clipyard drives an external `ffmpeg`/`ffprobe`: the copy the Windows installer ships next to
+//! Clipyard.exe, or a user-installed one (e.g. `winget install Gyan.FFmpeg.Essentials`). Search order:
 //!   1. an explicit path chosen in the app (file or folder),
 //!   2. the `CLIPYARD_FFMPEG` environment variable,
-//!   3. every folder on `PATH`,
-//!   4. the winget links/packages folders and `C:\ffmpeg\bin`.
+//!   3. the `ffmpeg` folder next to Clipyard.exe, then the exe's own folder,
+//!   4. every folder on `PATH`,
+//!   5. the winget links/packages folders and `C:\ffmpeg\bin`.
 
 use crate::error::{CoreError, CoreResult};
 use serde::Serialize;
@@ -57,6 +58,11 @@ fn candidates() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("CLIPYARD_FFMPEG") {
         dirs.push(dir_of(Path::new(&p)));
+    }
+    // The installer ships FFmpeg in an `ffmpeg` folder next to Clipyard.exe.
+    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        dirs.push(exe_dir.join("ffmpeg"));
+        dirs.push(exe_dir);
     }
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));

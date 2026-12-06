@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { redoLabel, undoLabel } from '../model/history';
 import * as ops from '../model/ops';
-import { closeProject, docOf, isDirty, openExport, redo, saveProject, saveProjectAs, select, store, undo, useEditor, apply } from '../state/store';
+import { closeProject, docOf, isDirty, openExport, redo, revealProject, saveProject, saveProjectAs, select, store, undo, useEditor, apply } from '../state/store';
 import { IconExport, IconHome, IconKeyboard, IconRedo, IconSave, IconUndo } from './icons';
 import { Wordmark } from './Logo';
 
@@ -10,6 +10,7 @@ export function TopBar() {
   const history = useEditor((s) => s.history)!;
   const dirty = useEditor(isDirty);
   const path = useEditor((s) => s.projectPath);
+  const autosaveError = useEditor((s) => s.autosaveError);
   const [name, setName] = useState(doc.project.name);
   useEffect(() => setName(doc.project.name), [doc.project.name]);
   const u = undoLabel(history);
@@ -47,9 +48,16 @@ export function TopBar() {
           {doc.project.aspect} · {doc.project.width}×{doc.project.height} · {doc.project.fps} fps
         </button>
         {doc.project.isSample && <span className="chip sample">Sample project</span>}
-        <span className={`save-state${dirty ? ' dirty' : ''}`} role="status">
-          {dirty ? 'Unsaved changes' : path ? 'Saved' : 'Not saved yet'}
-        </span>
+        {/* A project with a file saves itself a moment after each edit ("Saving…"); hover shows where. */}
+        {path && !(dirty && autosaveError) ? (
+          <button className={`save-state link${dirty ? ' dirty' : ''}`} aria-live="polite" onClick={() => void revealProject()} title={`${path}\nClick to show it in File Explorer`}>
+            {dirty ? 'Saving…' : 'Saved'}
+          </button>
+        ) : (
+          <span className={`save-state${dirty ? ' dirty' : ''}`} role="status">
+            {dirty ? 'Unsaved changes' : 'Not saved yet'}
+          </span>
+        )}
       </div>
       <div className="topbar-actions">
         <button className="icon-btn" onClick={undo} disabled={!u} aria-label={u ? `Undo ${u}` : 'Nothing to undo'} title={u ? `Undo ${u} (Ctrl+Z)` : 'Nothing to undo'}>

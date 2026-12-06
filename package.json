@@ -2,7 +2,7 @@
   "name": "clipyard",
   "private": true,
   "version": "0.1.0",
-  "description": "Clipyard — a focused desktop editor for short-form video.",
+  "description": "Clipyard â€” a focused desktop editor for short-form video.",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -14,7 +14,7 @@
     "app:dev": "tauri dev",
     "app:build": "tauri build --no-bundle",
     "app:build:test": "tauri build --no-bundle --features test-hooks",
-    "app:bundle": "tauri build"
+    "app:bundle": "node scripts/stage-ffmpeg.mjs && tauri build --config src-tauri/tauri.bundle.json"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.1.1",

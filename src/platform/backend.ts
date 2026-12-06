@@ -184,6 +184,11 @@ export const backend = {
   measureLoudness: (path: string, startSec: number, durationSec: number) => invoke<number | null>('measure_loudness', { path, startSec, durationSec }),
   saveProject: (path: string, contents: string) => invoke<void>('save_project_file', { path, contents }),
   loadProject: (path: string) => invoke<string>('load_project_file', { path }),
+  /** Where new projects go unless the user picked a folder (Videos\Clipyard Projects). */
+  defaultProjectsFolder: () => invoke<string>('default_projects_folder'),
+  /** Make `root\<name>` (numbered if taken) and return the project file path inside it. */
+  createProjectFolder: (root: string, name: string) => invoke<string>('create_project_folder', { root, name }),
+  revealProject: (path: string) => invoke<void>('reveal_project', { path }),
   writeAutosave: (contents: string) => invoke<void>('write_autosave', { contents }),
   readAutosave: () => invoke<string | null>('read_autosave'),
   clearAutosave: () => invoke<void>('clear_autosave'),

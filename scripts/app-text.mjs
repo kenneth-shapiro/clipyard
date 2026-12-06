@@ -138,7 +138,7 @@ async function main() {
 
     // ── A 9:16 project: harbor footage, and the spoken sentence on an audio track.
     await app.evaluate(`${C}
-      c.store.set({ recovery: null });
+      c.store.set({ recovery: null }); localStorage.setItem("clipyard.projectsFolder", ${JSON.stringify(join(work, "projects"))});
       try { localStorage.removeItem('clipyard.textPresets'); } catch {}
       await A.newProject({ name: 'Text', aspect: '9:16', resolution: '720p', fps: 30 });
       const [h, sp] = await A.importPaths(${JSON.stringify([harbor, speech])});

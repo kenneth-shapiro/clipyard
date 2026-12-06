@@ -23,6 +23,25 @@ export function saveExportFolder(dir: string): void {
   }
 }
 
+const PROJECTS_DIR_PREF = 'clipyard.projectsFolder';
+
+/** The folder new projects are created in, when the user picked one ("Save in → Change…"). */
+export function loadProjectsFolder(): string | null {
+  try {
+    return localStorage.getItem(PROJECTS_DIR_PREF);
+  } catch {
+    return null;
+  }
+}
+
+export function saveProjectsFolder(dir: string): void {
+  try {
+    localStorage.setItem(PROJECTS_DIR_PREF, dir);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 /** LUT files the user imported into the Adjustment panel's library (paths and names only). */
 export function loadLutLibrary(): Array<{ path: string; name: string }> {
   try {

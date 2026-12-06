@@ -111,8 +111,10 @@ async function main() {
   const [harbor, pulse, , music, still] = samples.media;
   const projPath = join(work, 'acceptance.clipyard');
   const outPath = join(work, 'acceptance.mp4');
+  const projectsRoot = join(work, 'projects');
   rmSync(projPath, { force: true });
   rmSync(outPath, { force: true });
+  rmSync(projectsRoot, { recursive: true, force: true });
 
   const app = await launch(9333);
   try {
@@ -122,6 +124,7 @@ async function main() {
 
     // ── Build: two clips + text overlay + music with fades at 30 fps
     const built = await app.evaluate(`${C}
+      localStorage.setItem('clipyard.projectsFolder', ${JSON.stringify(projectsRoot)});
       await A.newProject({ name: 'Acceptance', aspect: '9:16', resolution: '720p', fps: 30 });
       const ids = await A.importPaths(${JSON.stringify([pulse, harbor, music])});
       const [pulseId, harborId, musicId] = ids;
@@ -144,6 +147,20 @@ async function main() {
       return { duration: D().project.durationTicks, clips: D().clips.length, text: D().textOverlays.length, fps: D().project.fps };`);
     log('Edit built (2 video clips, text, music)', built.duration === 180 && built.clips === 3 && built.text === 1, built);
     await app.shot('02-editor');
+
+    // ── New projects get their own folder, and edits save themselves into it
+    const firstFile = join(projectsRoot, 'Acceptance', 'Acceptance.clipyard');
+    const autosaved = await app.evaluate(`${C}
+      await new Promise(r => setTimeout(r, 1800)); // autosave runs 1.2 s after the last edit
+      const path = S().projectPath;
+      const saved = JSON.parse(await window.__TAURI_INTERNALS__.invoke('load_project_file', { path }));
+      return { path, dirty: c.isDirty(), savedClips: saved.doc.clips.length, clips: D().clips.length, savedText: saved.doc.textOverlays.length, label: document.querySelector('.save-state')?.textContent };`);
+    log('New project: made its own folder and saved into it at once', autosaved.path === firstFile && existsSync(firstFile), autosaved.path);
+    log(
+      'Autosave: edits land in the project file without pressing Save',
+      !autosaved.dirty && autosaved.savedClips === autosaved.clips && autosaved.savedText === 1 && autosaved.label === 'Saved',
+      autosaved,
+    );
 
     // ── Undo / redo round trip
     const ur = await app.evaluate(`${C}
@@ -379,6 +396,21 @@ async function main() {
       key('ArrowDown'); const edit = c.playheadStore.get().frame;
       return { a, b, h, afterSplit, afterUndo, edit };`);
     log('Keyboard: frame step, jump, split (S), undo (Ctrl+Z), next edit (↓)', kb.a === 31 && kb.b === 61 && kb.h === 0 && kb.afterSplit === 4 && kb.afterUndo === 3 && kb.edit > 0, kb);
+
+    // ── Leaving right after an edit saves it instead of asking; a taken name gets a numbered folder
+    const leave = await app.evaluate(`${C}
+      const path = S().projectPath;
+      const name = 'Renamed just before leaving ' + Date.now();
+      A.apply('rename', d => c.ops.setProjectName(d, name));
+      const dirtyBefore = c.isDirty();
+      // A prompt would block here, so give up after 5 s (that counts as a failure).
+      const left = await Promise.race([A.closeProject().then(() => true), new Promise(r => setTimeout(() => r(false), 5000))]);
+      const saved = JSON.parse(await window.__TAURI_INTERNALS__.invoke('load_project_file', { path }));
+      const made = await A.newProject({ name: 'Acceptance', aspect: '16:9', resolution: '720p', fps: 30 });
+      return { dirtyBefore, left, screen: S().screen, savedName: saved.doc.project.name, name, made, second: S().projectPath };`);
+    log('Home right after an edit: saves it, no "unsaved changes" prompt', leave.dirtyBefore && leave.left && leave.savedName === leave.name, leave);
+    const secondFile = join(projectsRoot, 'Acceptance (2)', 'Acceptance (2).clipyard');
+    log('New project with a taken name: gets "Acceptance (2)"', leave.made && leave.second === secondFile && existsSync(secondFile) && existsSync(firstFile), leave.second);
   } finally {
     await app.close();
   }
@@ -402,8 +434,8 @@ async function main() {
     await full.close();
   }
 
-  // ── Crash recovery: edit, let autosave run, kill the process, relaunch
-  const crashName = `Recovered after crash ${Date.now()}`;
+  // ── Crash with a project that has a file: autosave already put the edits in it
+  const savedName = `Autosaved before crash ${Date.now()}`;
   const crash = await launch(9335);
   let beforeCrash;
   try {
@@ -411,25 +443,56 @@ async function main() {
       await window.__TAURI_INTERNALS__.invoke('clear_autosave');
       c.store.set({ recovery: null });
       await A.openProjectPath(${JSON.stringify(projPath)});
-      A.apply('rename', d => c.ops.setProjectName(d, ${JSON.stringify(crashName)}));
+      A.apply('rename', d => c.ops.setProjectName(d, ${JSON.stringify(savedName)}));
       A.apply('split', d => c.ops.splitAt(d, 45).doc);
+      const dirtyRightAfter = c.isDirty();
       await new Promise(r => setTimeout(r, 2500)); // autosave runs 1.2 s after the last edit
-      return { clips: D().clips.length, dirty: c.isDirty(), autosaveError: S().autosaveError };`);
+      return { clips: D().clips.length, dirtyRightAfter, dirty: c.isDirty(), autosaveError: S().autosaveError };`);
   } finally {
     await crash.kill();
   }
-  const after = await launch(9336);
+  const crashName = `Recovered after crash ${Date.now()}`;
+  const mid = await launch(9336);
+  let beforeCrash2;
+  try {
+    const r = await mid.evaluate(`${C}
+      const offered = !!S().recovery;
+      await A.openProjectPath(${JSON.stringify(projPath)});
+      return { offered, name: D().project.name, clips: D().clips.length, dirty: c.isDirty() };`);
+    log(
+      'Crash after editing a project with a file: reopening it has every edit (nothing to recover)',
+      beforeCrash.dirtyRightAfter && !beforeCrash.dirty && !beforeCrash.autosaveError && !r.offered && r.name === savedName && r.clips === beforeCrash.clips && !r.dirty,
+      { before: beforeCrash, after: r },
+    );
+
+    // ── Crash with a project that has no file (like the sample): the recovery file brings it back
+    beforeCrash2 = await mid.evaluate(`${C}
+      c.store.set({ projectPath: null });
+      A.apply('rename', d => c.ops.setProjectName(d, ${JSON.stringify(crashName)}));
+      A.apply('split', d => c.ops.splitAt(d, 45).doc);
+      await new Promise(r => setTimeout(r, 2500));
+      return { clips: D().clips.length, dirty: c.isDirty(), autosaveError: S().autosaveError };`);
+  } finally {
+    await mid.kill();
+  }
+  const after = await launch(9337);
   try {
     const r = await after.evaluate(`${C}
       const rec = S().recovery;
       const offered = !!rec && rec.name === ${JSON.stringify(crashName)};
+      // Starting and closing another project, or closing the window, must not throw the offer away.
+      await A.newProject({ name: 'While recovery waits', aspect: '9:16', resolution: '720p', fps: 30 });
+      await A.closeProject();
+      const closeOk = await c.handleWindowClose();
+      const fileKept = !!(await window.__TAURI_INTERNALS__.invoke('read_autosave'));
       await A.restoreRecovery();
-      return { offered, name: D().project.name, clips: D().clips.length, dirty: c.isDirty(), path: S().projectPath };`);
+      return { offered, fileKept, closeOk, name: D().project.name, clips: D().clips.length, dirty: c.isDirty(), path: S().projectPath };`);
     log(
-      'Crash recovery: unsaved edits come back after the app is killed',
-      beforeCrash.dirty && !beforeCrash.autosaveError && r.offered && r.name === crashName && r.clips === beforeCrash.clips && r.dirty && r.path === projPath,
-      { offered: r.offered, clips: `${r.clips} (before crash ${beforeCrash.clips})`, dirty: r.dirty },
+      'Crash recovery: unsaved edits of a project with no file come back after the app is killed',
+      beforeCrash2.dirty && !beforeCrash2.autosaveError && r.offered && r.name === crashName && r.clips === beforeCrash2.clips && r.dirty && r.path === null,
+      { offered: r.offered, clips: `${r.clips} (before crash ${beforeCrash2.clips})`, dirty: r.dirty },
     );
+    log('Recovery offer survives starting/closing another project and closing the window', r.fileKept && r.closeOk, r);
     await after.shot('07-restored-after-crash');
 
     // ── Reload recovery: edit, let autosave run, reload the window
