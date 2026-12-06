@@ -1,6 +1,6 @@
 # Clipyard
 
-A focused desktop editor for short-form video. Import your own clips, arrange and trim them on a
+A focused desktop editor for short-form or long-form video. Import your own clips, arrange and trim them on a
 multitrack timeline, add text, captions and music, and render a verified MP4.
 
 Clipyard is an original product (name, identity, layout and code). It is not affiliated with any
