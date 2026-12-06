@@ -1,5 +1,5 @@
 /**
- * CapCut's Text inspector, shared by text and captions: the Basic panel (font, size, pattern,
+ * The Text inspector, shared by text and captions: the Basic panel (font, size, pattern,
  * case, colour, spacing, alignment, preset styles, then Stroke / Background / Shadow sections you
  * tick on) and the Animation panel (In / Out / Loop galleries with a length slider).
  */
@@ -16,7 +16,7 @@ import { loadTextPresets, saveTextPresets, type SavedTextLook } from './prefs';
 
 export type StyleUpdate = (label: string, patch: Partial<TextStyle>, key: string) => void;
 
-/** A section with a tick box in its header (CapCut's Stroke / Background / Shadow). */
+/** A section with a tick box in its header (Stroke / Background / Shadow). */
 function CheckSection({ title, checked, onToggle, children }: { title: string; checked: boolean; onToggle: (on: boolean) => void; children: ReactNode }) {
   return (
     <div className={`check-section${checked ? ' on' : ''}`}>
@@ -74,14 +74,14 @@ function PresetTile({ name, look, on, font, onApply, onRemove }: { name: string;
   );
 }
 
-/** CapCut's Case toggles: click one to turn it on, click it again for the text as typed. */
+/** Case toggles: click one to turn it on, click it again for the text as typed. */
 const CASES: Array<{ value: TextStyle['textCase']; label: string; title: string }> = [
   { value: 'upper', label: 'TT', title: 'ALL CAPS' },
   { value: 'lower', label: 'tt', title: 'all lowercase' },
   { value: 'title', label: 'Tt', title: 'Title Case' },
 ];
 
-/** CapCut's "None" preset style: plain white text, no outline, background or shadow. */
+/** The "None" preset style: plain white text, no outline, background or shadow. */
 const NONE_LOOK: TextPreset['look'] = { color: '#ffffff', stroke: null, shadow: null, background: null };
 
 /** Text › Basic. */
@@ -228,7 +228,7 @@ export function TextBasicPanel({ style, update, idKey }: { style: TextStyle; upd
   );
 }
 
-/** CapCut's Blend section: tick it to change the opacity; untick it for fully opaque text. */
+/** The Blend section: tick it to change the opacity; untick it for fully opaque text. */
 function BlendSection({ opacity, update }: { opacity: number; update: StyleUpdate }) {
   const [open, setOpen] = useState(opacity < 1);
   const on = open || opacity < 1;

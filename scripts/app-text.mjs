@@ -1,4 +1,4 @@
-// Drives the REAL Clipyard desktop app through rich text and auto captions: CapCut-style text
+// Drives the REAL Clipyard desktop app through rich text and auto captions: styled text
 // tiles, Text › Basic (pattern, case, fonts, outline / background / shadow, preset styles),
 // Text › Animation (In / Out / Loop), auto captions on a sentence spoken by Windows' text-to-speech
 // (downloading speech recognition once if needed), caption styles for all or one, word highlight
@@ -146,7 +146,7 @@ async function main() {
       A.select(null); A.seek(0); await wait(400);
       return true;`);
 
-    // ── Text panel: CapCut-style tiles add text with a look.
+    // ── Text panel: style tiles add text with a look.
     const add = await app.evaluate(`${C}
       await tab('.left-panel .tabs', 'Text');
       const tiles = qa('.add-text .tile').length;
@@ -184,7 +184,7 @@ async function main() {
       const s = t0().style;
       return { italic: s.italic, underline: s.underline, textCase: s.textCase, font: s.font, pick, fonts: fonts.length, sections, shadow: !!s.shadow, presets, pattern, cases, none: !!byLabel('No preset style'), save: qa('.inspector button').some(b => b.textContent === 'Save as preset') };`);
     log(
-      'Text › Basic, laid out like CapCut: B / U / I, Case TT / tt / Tt, installed fonts, a None preset style first, Blend / Stroke / Background / Shadow sections you tick on, Save as preset',
+      'Text › Basic: B / U / I, Case TT / tt / Tt, installed fonts, a None preset style first, Blend / Stroke / Background / Shadow sections you tick on, Save as preset',
       basic.italic && basic.underline && basic.textCase === 'upper' && basic.font === basic.pick && basic.fonts > 3 && basic.sections.join() === 'Blend,Stroke,Background,Shadow' && basic.shadow && basic.presets === 13 && basic.pattern === 'Bold,Underline,Italic' && basic.cases === 'TT,tt,Tt' && basic.none && basic.save,
       basic,
     );
@@ -240,7 +240,7 @@ async function main() {
       { ...ac, words: ac.words?.map((w) => `${w.text}@${w.t}`).join(' ') },
     );
 
-    // ── Caption templates (CapCut's): one click styles every caption, with the word highlight.
+    // ── Caption templates: one click styles every caption, with the word highlight.
     const tpl = await app.evaluate(`${C}
       const tiles = qa('.caption-templates .tile').length;
       q('[data-caption-template="yellow-word"]').click(); await wait(200);

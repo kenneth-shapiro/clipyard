@@ -138,7 +138,7 @@ const MIGRATIONS: Record<number, (raw: RawFile) => RawFile> = {
     }
     return { ...raw, version: 5, doc };
   },
-  // 5 → 6: text and captions get the full text style (CapCut's Text › Basic) and animations;
+  // 5 → 6: text and captions get the full text style (Text › Basic) and animations;
   // captions keep word timings and their own style changes. Old looks convert exactly: the
   // backing box becomes a background (40 % padding, 0.22 roundness), no box means the soft shadow.
   5: (raw) => {

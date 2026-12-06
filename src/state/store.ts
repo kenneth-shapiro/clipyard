@@ -1217,7 +1217,7 @@ export function applyLook(target: Selection | null, look: { filter?: string; pre
 // ───────────────────────────── transitions from the panel ─────────────────────────────
 
 /**
- * A transition that runs past the footage repeats edge frames (CapCut's "duplicate frames"): say so,
+ * A transition that runs past the footage repeats edge frames ("duplicate frames"): say so,
  * with how many. Clip lengths never change.
  */
 export function noteDuplicateFrames(clipId: string) {
@@ -1820,7 +1820,7 @@ export function duplicateSelection() {
 }
 
 /**
- * Add text at the playhead: plain, a title, a lower third, or (CapCut's text styles) plain text
+ * Add text at the playhead: plain, a title, a lower third, or (text styles) plain text
  * with a preset look.
  */
 export function addTextAtPlayhead(preset: 'title' | 'lower' | 'plain' = 'plain', look?: Partial<TextStyle>) {
@@ -2203,12 +2203,12 @@ export interface AutoCaptionOptions {
   hints: string;
   length: CaptionLength;
   removeFillers: boolean;
-  /** Replace the captions there are (CapCut's "Clear current captions"); otherwise add to them. */
+  /** Replace the captions there are ("Delete current captions"); otherwise add to them. */
   replace: boolean;
 }
 
 /**
- * CapCut's Auto captions: mix the timeline's sound, recognise the speech on this computer, and
+ * Auto captions: mix the timeline's sound, recognise the speech on this computer, and
  * turn it into captions (one undo step). The word timings are kept for the word highlight.
  */
 export async function autoCaptions(o: AutoCaptionOptions): Promise<number> {

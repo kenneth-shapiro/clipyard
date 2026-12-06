@@ -1,5 +1,5 @@
 /**
- * Caption style templates (CapCut's caption Templates): ready-made caption looks, most with the
+ * Caption style templates (the Captions panel's Templates): ready-made caption looks, most with the
  * word highlight built in, applied to every caption in one click. Clipyard's own designs.
  */
 import { DEFAULT_SHADOW } from './textStyle';

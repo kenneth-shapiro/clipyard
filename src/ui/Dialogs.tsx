@@ -626,7 +626,7 @@ export function ExportDialog() {
   );
 }
 
-/** One tickable part of the export dialog (CapCut-style): a checkbox header, its settings below when ticked. */
+/** One tickable part of the export dialog: a checkbox header, its settings below when ticked. */
 function ExportSection({
   kind,
   title,

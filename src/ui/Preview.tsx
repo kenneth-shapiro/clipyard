@@ -472,7 +472,7 @@ function SelectionBox({
     });
   };
 
-  // The rotate handle sits below the picture (CapCut's place), kept inside the visible canvas.
+  // The rotate handle sits below the picture, kept inside the visible canvas.
   const below = rotate({ x: 0, y: fr.h / 2 + 26 / scale }, fr.rotation);
   const hx = Math.min(W * scale - 14, Math.max(14, (centre.x + below.x) * scale));
   const hy = Math.min(H * scale - 14, Math.max(14, (centre.y + below.y) * scale));

@@ -36,7 +36,7 @@ export const NEUTRAL_ADJUST: ColorAdjust = {
 
 export const ADJUST_KEYS = Object.keys(NEUTRAL_ADJUST) as (keyof ColorAdjust)[];
 
-/** The Adjust tab's groups, in CapCut's order. */
+/** The Adjust tab's groups, in display order. */
 export const ADJUST_GROUPS: ReadonlyArray<{ title: string; keys: (keyof ColorAdjust)[] }> = [
   { title: 'Colour', keys: ['temperature', 'tint', 'saturation'] },
   { title: 'Lightness', keys: ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'brilliance'] },

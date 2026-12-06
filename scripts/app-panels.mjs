@@ -184,7 +184,7 @@ async function main() {
       const h = clip('${ids.h}');
       const sel = S().selection;
       const head = q('.inspector .insp-kind')?.textContent;
-      // CapCut-style: nothing moves; the chip sits on the cut and the marked span straddles it.
+      // Nothing moves; the chip sits on the cut and the marked span straddles it.
       const chip = q('[data-clip="${ids.h}"] .tr-chip').getBoundingClientRect();
       const band = q('[data-clip="${ids.h}"] .xfade').getBoundingClientRect();
       const left = q('[data-clip="${ids.h}"]').getBoundingClientRect().left;
@@ -378,7 +378,7 @@ async function main() {
       return { speed, keep, after: clip('${ids.h}').speed, fade: clip('${ids.h}').fadeInTicks };`);
     log('Speed: typing a duration sets the speed; Change audio pitch is the inverse of keep pitch; audio fades are in seconds', sp.speed === 2 && sp.keep === false && sp.after === 1 && sp.fade === 15, sp);
 
-    // ── Volume line on timeline clips (CapCut's): drag it up or down, see the dB while dragging.
+    // ── Volume line on timeline clips: drag it up or down, see the dB while dragging.
     const vl = await app.evaluate(`${C}
       A.select(null); await wait(200);
       const el = q('[data-clip="${ids.h}"]');
@@ -407,7 +407,7 @@ async function main() {
       vl.band && vl.wave && vl.audioBand && vl.vol === 1 && volSnap.vol === 1 && volSnap.tip === '0.0 dB' && mid.vol > 1.2 && /^\+\d+\.\d dB$/.test(mid.tip ?? '') && mid.sel?.kind === 'clip' && mid.sel?.id === ids.h && up.tipGone && up.after === mid.vol && up.undone === 1 && silent === 0,
       { ...vl, volSnap, mid, up, silent },
     );
-    // Waveforms: the current (CapCut-style) pictures, under video clips and across sound clips; a
+    // Waveforms: the current bottom-up pictures, under video clips and across sound clips; a
     // sound clip's waveform is lined up with its trim (not stretched over the clip body), and the
     // waves shrink when the clip is turned down.
     const wv = await app.evaluate(`${C}
@@ -477,7 +477,7 @@ async function main() {
     const rotated = await app.evaluate(`${C} const r = clip('${ids.m}').transform.rotation; A.apply('r0', d => c.ops.updateClip(d, '${ids.m}', { transform: { rotation: 0 } })); return r;`);
     log('Canvas: moving near the centre snaps to it (Alt turns snapping off); the round handle rotates', snapped.x === 0.5 && snapped.y === 0.5 && free.x > 0.5 && Math.abs(rotated) > 10, { snapped, free: free.x, rotated });
 
-    // ── Animation tab (CapCut's In / Out / Combo): galleries, moving previews, duration, timeline bands.
+    // ── Animation tab (In / Out / Combo): galleries, moving previews, duration, timeline bands.
     const an = await app.evaluate(`${C}
       A.select({ kind: 'clip', id: '${ids.m}' }); await wait(300);
       await tab('.insp-tabs', 'Animation');

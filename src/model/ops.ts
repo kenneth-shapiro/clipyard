@@ -71,7 +71,7 @@ export const TRANSITION_DIRECTIONS: readonly TransitionDirection[] = ['left', 'r
 export const transitionHasDirection = (k: TransitionKind): boolean => k === 'slide' || k === 'push' || k === 'wipe';
 
 /**
- * How a transition of `d` frames sits on its cut, like CapCut's: centred on the join, `before` frames
+ * How a transition of `d` frames sits on its cut: centred on the join, `before` frames
  * over the end of the outgoing clip and `after` frames over the start of the incoming one. Nothing
  * moves on the timeline; each clip plays on past the cut (into its handle) for the other half.
  */
@@ -127,7 +127,7 @@ export function clipDefaults(): Omit<Clip, 'id' | 'trackId' | 'assetId' | 'start
   };
 }
 
-/** Mask shapes in the order CapCut's gallery shows them. */
+/** Mask shapes in the order the gallery shows them. */
 export const MASK_SHAPES: readonly MaskShape[] = ['linear', 'mirror', 'ellipse', 'rectangle', 'star', 'heart', 'text'];
 export const MAX_MASK_TEXT = 40;
 
@@ -399,12 +399,12 @@ export interface AddClipOptions {
   atTicks?: Ticks;
   /**
    * Line the clip up with the clip before `atTicks` (no gap) and move the clips after it along to
-   * make room, as CapCut's main track does.
+   * make room.
    */
   lineUp?: boolean;
 }
 
-/** The main track: the bottom video track (CapCut's main track). */
+/** The main track: the bottom video track. */
 export function mainTrackId(doc: ProjectDoc): string | null {
   return doc.tracks.filter((t) => t.kind === 'video').sort((a, b) => a.order - b.order)[0]?.id ?? null;
 }
@@ -758,7 +758,7 @@ export function maxTransitionTicks(doc: ProjectDoc, clipId: string): Ticks {
 
 /**
  * Frames of a transition that have no footage behind them and repeat a clip's edge frame instead
- * (CapCut's "duplicate frames"): `outgoing` at the end of the previous clip, `incoming` at the start
+ * ("duplicate frames"): `outgoing` at the end of the previous clip, `incoming` at the start
  * of `clipId`. Both 0 when the clips have enough footage past the cut.
  */
 export function transitionDuplicateFrames(doc: ProjectDoc, clipId: string, durationTicks?: Ticks): { outgoing: number; incoming: number } {
@@ -1189,7 +1189,7 @@ export function applyLookToTrack(doc: ProjectDoc, clipId: string): { doc: Projec
   return { doc: finalize(replaceClips(doc, updated)), count: updated.length };
 }
 
-/** Give every picture clip on the track the same canvas fill (CapCut's "Apply to all"). */
+/** Give every picture clip on the track the same canvas fill ("Apply to all"). */
 export function applyBackgroundToTrack(doc: ProjectDoc, clipId: string): { doc: ProjectDoc; count: number } {
   const clip = getClip(doc, clipId);
   const others = trackClips(doc, clip.trackId).filter((c) => c.id !== clipId && isVisualClip(doc, c));
@@ -1260,7 +1260,7 @@ export function deleteAdjustments(doc: ProjectDoc, ids: readonly string[]): Proj
 
 /**
  * Set or clear (null) a clip's In, Out or Combo animation. A combo replaces In and Out, and an In or
- * Out replaces a combo (CapCut's rule). Lengths stay within the clip, and In + Out never overlap:
+ * Out replaces a combo. Lengths stay within the clip, and In + Out never overlap:
  * the other one shortens (or goes when no room is left). Without a length, a changed preset keeps
  * the current length; a new one gets half a second (combos: their own default).
  */
@@ -1735,7 +1735,7 @@ export type CaptionStylePatch = Partial<Omit<CaptionStyle, 'style' | 'anim'>> & 
 
 /**
  * Change the look all captions share. Style fields changed here also replace those fields in
- * every caption's own changes (CapCut's "apply to all captions").
+ * every caption's own changes ("Apply to all captions").
  */
 export function setCaptionStyle(doc: ProjectDoc, patch: CaptionStylePatch): ProjectDoc {
   const { style, ...rest } = patch;
@@ -1787,7 +1787,7 @@ function fitTextAnims(a: TextAnimations, dur: Ticks): TextAnimations {
 /**
  * Set or clear an In / Out / Loop animation (`durationTicks` defaults to the preset's length; a
  * new preset keeps the current length). For text, `target` is its id; for captions it is
- * 'captions' (one set of animations for every caption, like CapCut's).
+ * 'captions' (one set of animations for every caption).
  */
 export function setTextAnimation(doc: ProjectDoc, target: string, slot: TextAnimSlot, a: { kind: string; durationTicks?: Ticks } | null): ProjectDoc {
   const cur = target === 'captions' ? doc.captionStyle.anim : doc.textOverlays.find((t) => t.id === target)?.anim;

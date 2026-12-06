@@ -250,7 +250,7 @@ let lastTab: ClipTab = 'video';
 let lastSub: VideoSub = 'basic';
 
 /**
- * ◀ ◆ ▶ next to an animatable property (CapCut's keyframe controls): jump to the previous keyframe,
+ * ◀ ◆ ▶ next to an animatable property (keyframe controls): jump to the previous keyframe,
  * add or remove one at the playhead, jump to the next. The diamond is filled when there is a
  * keyframe here, outlined in the accent colour when the property is animated elsewhere.
  * Position passes both X and Y: they are keyed together.
@@ -322,7 +322,7 @@ function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
   const isVisual = asset.kind !== 'audio' && !clip.audioOnly;
   const hasSound = asset.hasAudio && !isFreeze;
   const hasSpeed = !isFreeze && asset.kind !== 'image';
-  // CapCut's order: Video, Audio, Speed, Animation, Adjust.
+  // Order: Video, Audio, Speed, Animation, Adjust.
   const tabs: Array<{ id: ClipTab; label: string }> = [
     ...(isVisual ? [{ id: 'video' as const, label: 'Video' }] : []),
     ...(hasSound || !isVisual ? [{ id: 'audio' as const, label: 'Audio' }] : []),
@@ -668,7 +668,7 @@ function BasicPanel({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
   const anyLocked = (['x', 'y', 'scale', 'rotation', 'opacity'] as const).some(locked);
   const scale = value('scale');
   const stretch = clip.transform.stretch;
-  // Position in pixels from the canvas centre, Y upwards (CapCut's convention).
+  // Position in pixels from the canvas centre, Y upwards.
   const px = Math.round((value('x') - 0.5) * W);
   const py = Math.round((0.5 - value('y')) * H);
   const box = clipBox(doc, clip, k);
@@ -1165,7 +1165,7 @@ function SpeedTab({ clip }: { clip: Clip }) {
   const playsSound = asset.hasAudio && !clip.audioDetached;
   const sourceLen = clip.outTicks - clip.inTicks;
   const durSec = ops.clipDuration(clip) / fps;
-  // CapCut's Duration box: typing a length sets the speed that gives it.
+  // Duration box: typing a length sets the speed that gives it.
   const setDuration = (sec: number) => {
     const speed = Math.min(ops.MAX_SPEED, Math.max(ops.MIN_SPEED, sourceLen / (sec * fps)));
     setClipSpeed(clip.id, speed, false);
@@ -1434,7 +1434,7 @@ function TextArea({ label, value, onCommit }: { label: string; value: string; on
 type TextTab = 'text' | 'animation';
 let lastTextTab: TextTab = 'text';
 
-/** CapCut's Text / Animation tabs. */
+/** The Text / Animation tabs. */
 function TextTabs({ id, active, onChoose }: { id: string; active: TextTab; onChoose: (t: TextTab) => void }) {
   return (
     <div className="insp-tabs" role="tablist" aria-label="Text settings">

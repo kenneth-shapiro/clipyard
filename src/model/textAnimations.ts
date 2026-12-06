@@ -1,5 +1,5 @@
 /**
- * Text animations — CapCut's Text › Animation: an In animation as the text appears, an Out
+ * Text animations — Text › Animation: an In animation as the text appears, an Out
  * animation as it goes, and a Loop that repeats in between. Clipyard's presets are its own.
  *
  * Movement presets are curves over normalised time (the clip animation format): `dx`/`dy` move by

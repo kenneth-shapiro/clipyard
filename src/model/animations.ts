@@ -1,5 +1,5 @@
 /**
- * Preset clip animations — CapCut's Animation tab: an In animation at the clip start, an Out
+ * Preset clip animations — the Animation tab: an In animation at the clip start, an Out
  * animation at its end, or a Combo instead of both. Clipyard's presets are its own.
  *
  * Each preset is a short curve per property, over normalised time 0..1. They are merged into the
@@ -144,7 +144,7 @@ export const presetsFor = (slot: AnimSlot): AnimPreset[] => ANIM_PRESETS.filter(
 export const NO_ANIMATIONS = (): ClipAnimations => ({ in: null, out: null, combo: null });
 export const hasAnimations = (a: ClipAnimations): boolean => !!(a.in || a.out || a.combo);
 
-/** Default In/Out length, like CapCut's. */
+/** Default In/Out length. */
 export const DEFAULT_ANIM_SEC = 0.5;
 
 /** Value of a curve at normalised time `u` (held before the first point and after the last). */

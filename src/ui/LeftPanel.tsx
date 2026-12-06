@@ -340,7 +340,7 @@ const mb = (bytes: number) => `${Math.round(bytes / 1048576)} MB`;
 /** Choices kept while the app is open. */
 const autoPrefs = { language: 'auto', length: 'medium' as CaptionLength, removeFillers: false, replace: true, hints: '', model: '' };
 
-/** CapCut's Auto captions: recognise the speech on the timeline and add captions. */
+/** Auto captions: recognise the speech on the timeline and add captions. */
 function AutoCaptions({ hasCaptions }: { hasCaptions: boolean }) {
   const speech = useEditor((s) => s.speech);
   const [o, setO] = useState(autoPrefs);
@@ -458,7 +458,7 @@ function AutoCaptions({ hasCaptions }: { hasCaptions: boolean }) {
   );
 }
 
-/** CapCut's caption Templates: a ready-made look (most with the word highlight) for every caption. */
+/** Caption templates: a ready-made look (most with the word highlight) for every caption. */
 function CaptionTemplates({ hasWords }: { hasWords: boolean }) {
   const doc = useEditor(docOf)!;
   const cs = doc.captionStyle;

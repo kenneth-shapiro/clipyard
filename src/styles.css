@@ -2295,7 +2295,7 @@ button.save-state.link:hover {
   border-left: 1px dashed rgba(255, 255, 255, 0.55);
   border-right: 1px dashed rgba(255, 255, 255, 0.55);
 }
-/* The volume line (CapCut's): under a video clip's filmstrip, or across an audio clip's waveform. */
+/* The volume line: under a video clip's filmstrip, or across an audio clip's waveform. */
 .vol-band {
   position: absolute;
   left: 1px;
@@ -2432,7 +2432,7 @@ button.save-state.link:hover {
 .timed.dim {
   opacity: 0.45;
 }
-/* The transition marker on a cut: CapCut-style, click to select and edit. */
+/* The transition marker on a cut: click to select and edit. */
 .tr-chip {
   position: absolute;
   top: 50%;
@@ -3341,7 +3341,7 @@ kbd {
   width: 64px;
 }
 
-/* ───────── Text (CapCut's Text › Basic / Animation) and auto captions ───────── */
+/* ───────── Text (Text › Basic / Animation) and auto captions ───────── */
 .panel-sub {
   margin: 4px 0 6px;
   font-size: 11.5px;

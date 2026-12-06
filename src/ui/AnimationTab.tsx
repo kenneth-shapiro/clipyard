@@ -1,5 +1,5 @@
 /**
- * The clip inspector's Animation tab (CapCut's): In / Out / Combo galleries of preset animations,
+ * The clip inspector's Animation tab: In / Out / Combo galleries of preset animations,
  * each tile showing its motion on hover, and a Duration slider for the chosen one.
  */
 import { useRef, useState } from 'react';

@@ -1,5 +1,5 @@
 /**
- * Text styles (CapCut's Text › Basic): defaults, limits, letter case and the one-click preset
+ * Text styles (Text › Basic): defaults, limits, letter case and the one-click preset
  * looks. Shared by text overlays and captions; drawn by the one text renderer (`textRaster.ts`).
  */
 import type { TextAlign, TextBackground, TextCase, TextShadow, TextStroke, TextStyle } from './types';
@@ -119,7 +119,7 @@ export function applyCase(text: string, c: TextCase): string {
   }
 }
 
-/** One of CapCut's preset looks: it changes colours and effects, never the font or size. */
+/** A preset look: it changes colours and effects, never the font or size. */
 export interface TextPreset {
   id: string;
   name: string;

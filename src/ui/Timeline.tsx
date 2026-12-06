@@ -649,7 +649,7 @@ function ClipItem({
   if (clip.lut || !isNeutralAdjust(clip.color)) badges.push({ text: 'Adj', title: clip.lut ? `Colour: ${clip.lut.name}` : 'Colour adjustments' });
   if (clip.canvas.kind !== 'none') badges.push({ text: clip.canvas.kind === 'blur' ? 'Blur bg' : 'Canvas', title: clip.canvas.kind === 'blur' ? 'Blurred canvas fill' : 'Colour canvas fill' });
   const kfTimes = ops.keyframeTimes(clip);
-  // In / Out / Combo animations, CapCut-style: a band over the part of the clip they play in.
+  // In / Out / Combo animations: a band over the part of the clip they play in.
   const animBands = animWindows(clip.anim, dur).map((a) => ({
     slot: a.slot,
     len: a.len,
@@ -702,7 +702,7 @@ function ClipItem({
       {hasVolume && <VolumeLine clip={clip} asset={asset} kind={viewKind === 'audio' ? 'audio' : 'video'} w={w} pxPerTick={pxPerTick} dim={!audible} offline={offline} />}
       {xf > 0 && <span className={`xfade xf-${clip.transitionIn!.kind}`} style={{ left: -xfBefore * pxPerTick, width: xf * pxPerTick }} aria-hidden="true" />}
       {xf > 0 && (
-        // The transition is its own item, like CapCut's: it sits on the cut; click it to edit or delete it.
+        // The transition is its own item: it sits on the cut; click it to edit or delete it.
         <button
           className={`tr-chip${transitionSelected ? ' on' : ''}`}
           style={{ left: -11 }}
@@ -752,7 +752,7 @@ const AUDIO_CLIP_H = 34;
 const VOLUME_DRAG_PX = 100;
 
 /**
- * CapCut's volume line: a line across the clip's waveform at the clip's volume (with the fade
+ * The volume line: a line across the clip's waveform at the clip's volume (with the fade
  * ramps, and following the curve when the volume is keyframed). Drag it up or down to set the
  * volume; the level shows in dB while dragging and snaps to 0 dB (Alt: no snapping). An animated
  * volume gets a keyframe at the playhead, like the inspector's slider.
@@ -781,7 +781,7 @@ function VolumeLine({ clip, asset, kind, w, pxPerTick, dim, offline }: { clip: C
     .join(' ');
   const wavePath = asset.wavePath ?? (asset.kind === 'audio' ? asset.stripPath : null);
   const wave = wavePath && !offline ? backend.mediaUrl(wavePath) : null;
-  // The waveform follows the volume, like CapCut's: at 0 dB the loudest moment reaches the line's
+  // The waveform follows the volume: at 0 dB the loudest moment reaches the line's
   // 0 dB height (three quarters up); turning the clip down shrinks it, up grows it to the top.
   const loudest = animated ? Math.max(...clip.keyframes.volume.map((k) => k.v)) : clip.volume;
   const waveScale = Math.max(0, Math.min(1, dbToLine(0) * loudest));

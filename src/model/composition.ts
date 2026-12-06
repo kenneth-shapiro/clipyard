@@ -60,7 +60,7 @@ export interface VideoLayer {
   /**
    * Repeated edge frames: a transition plays across each cut, so the layer runs past its clip into
    * the footage beyond it; where that footage runs out, the first frame is held for `holdInTicks`
-   * at the layer start and the last for `holdOutTicks` at its end (CapCut's "duplicate frames").
+   * at the layer start and the last for `holdOutTicks` at its end ("duplicate frames").
    */
   holdInTicks: Ticks;
   holdOutTicks: Ticks;

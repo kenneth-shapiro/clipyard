@@ -29,7 +29,7 @@ describe('preset animations', () => {
     for (const p of outs) for (const [k, pts] of Object.entries(p.curve)) expect(pts[0][1], `${p.id} ${k}`).toBe(IDENTITY[k as keyof typeof IDENTITY]);
   });
 
-  it('follows CapCut’s rules: a combo replaces In and Out, In + Out fit the clip', () => {
+  it('follows the rules: a combo replaces In and Out, In + Out fit the clip', () => {
     const { doc, id } = oneClip();
     let d = ops.setClipAnimation(doc, id, 'in', { kind: 'in-fade' });
     expect(animOf(d, id).in).toEqual({ kind: 'in-fade', durationTicks: 15 });

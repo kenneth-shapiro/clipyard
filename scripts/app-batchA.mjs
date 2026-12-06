@@ -205,7 +205,7 @@ async function main() {
     log('Eyedropper picks the green-screen colour from the preview', key.picking && key.ok && !key.after && kr < 30 && kg > 150 && kg < 200 && kb > 40 && kb < 90, key);
 
     // Inspector: tabs and keyframe diamonds.
-    // Tabs follow CapCut: Video (Basic / Remove BG / Mask), Audio, Speed, Animation, Adjust.
+    // Tabs: Video (Basic / Remove BG / Mask), Audio, Speed, Animation, Adjust.
     const tab = (sel, name) => `[...document.querySelectorAll('${sel} [role=tab]')].find(b => b.textContent === '${name}').click(); await new Promise(r => setTimeout(r, 300));`;
     const ui = await app.evaluate(`${C}
       A.select({ kind: 'clip', id: '${ids.a}' });

@@ -227,7 +227,7 @@ export function Toggle({ label, checked, onChange, disabled, hint }: { label: st
 }
 
 /**
- * A compact number box with a short label in front (CapCut's "X [ 0 ]"). Enter or leaving the box
+ * A compact number box with a short label in front ("X [ 0 ]"). Enter or leaving the box
  * commits; ↑/↓ step (Shift: ×10).
  */
 export function NumberField({

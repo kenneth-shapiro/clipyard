@@ -136,7 +136,7 @@ export interface Keyframe {
 export type Keyframes = Record<KeyframeProp, Keyframe[]>;
 
 /**
- * Colour adjustments, grouped like CapCut's Adjust tab: colour, lightness, effects. Values are −1..1
+ * Colour adjustments, grouped like the Adjust tab: colour, lightness, effects. Values are −1..1
  * (0 = unchanged) except `sharpen`, `clarity` and `fade`, 0..1. A negative vignette lightens the edges.
  */
 export interface ColorAdjust {
@@ -271,7 +271,7 @@ export interface Clip {
   chromaKey: ChromaKey | null;
   mask: Mask | null;
   canvas: ClipCanvas;
-  /** Preset animations (CapCut's Animation tab): in at the start, out at the end, or a combo. */
+  /** Preset animations (the Animation tab): in at the start, out at the end, or a combo. */
   anim: ClipAnimations;
 }
 
@@ -293,7 +293,7 @@ export interface ClipAnimations {
 
 export type TextAlign = 'left' | 'center' | 'right';
 
-/** CapCut's "Case" buttons: as typed, ALL CAPS, all lowercase, Title Case. */
+/** The "Case" buttons: as typed, ALL CAPS, all lowercase, Title Case. */
 export type TextCase = 'none' | 'upper' | 'lower' | 'title';
 
 /** Outline around the letters. `width` is a percentage of the font size. */
@@ -319,7 +319,7 @@ export interface TextBackground {
   padding: number;
 }
 
-/** How text looks (CapCut's Text › Basic). Shared by text and captions. */
+/** How text looks (Text › Basic). Shared by text and captions. */
 export interface TextStyle {
   /** Font family; '' = Clipyard's default (Segoe UI). */
   font: string;
@@ -350,7 +350,7 @@ export interface TextAnim {
   durationTicks: Ticks;
 }
 
-/** CapCut's Text › Animation: In, Out and Loop (a loop plays between them). */
+/** Text › Animation: In, Out and Loop (a loop plays between them). */
 export interface TextAnimations {
   in: TextAnim | null;
   out: TextAnim | null;

@@ -391,7 +391,7 @@ fn wave_boost_db(peak_db: Option<f64>) -> f64 {
 }
 
 /// The ffmpeg filter that draws the waveform: the sound's peaks as bars rising from the bottom
-/// (like CapCut's), scaled so the file's loudest moment reaches the top.
+/// (bottom-up), scaled so the file's loudest moment reaches the top.
 fn wave_filter(width: u32, boost_db: f64) -> String {
     format!(
         "[0:a:0]aformat=channel_layouts=mono,volume={boost_db:.1}dB,\

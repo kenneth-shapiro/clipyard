@@ -1,5 +1,5 @@
 /**
- * Auto captions: turn recognised speech (words with times) into caption lines, CapCut-style —
+ * Auto captions: turn recognised speech (words with times) into caption lines —
  * short lines that break at pauses, at the end of sentences and at a length limit — and keep each
  * word's timing for the word highlight.
  */
@@ -26,7 +26,7 @@ export const CAPTION_LENGTHS: Record<CaptionLength, { label: string; chars: numb
   long: { label: 'Long (sentences)', chars: 70, words: 14, sec: 6 },
 };
 
-/** Filler sounds (CapCut's "Identify filler words"); words like "like" are left alone, they are often meant. */
+/** Filler sounds ("Identify filler words"); words like "like" are left alone, they are often meant. */
 const FILLERS = new Set(['um', 'umm', 'ummm', 'uh', 'uhh', 'uhm', 'uhmm', 'er', 'erm', 'ah', 'ahh', 'hmm', 'hm', 'mm', 'mmm', 'mhm', 'eh']);
 
 export function isFiller(word: string): boolean {
