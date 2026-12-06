@@ -2,7 +2,8 @@
   "name": "clipyard",
   "private": true,
   "version": "0.1.0",
-  "description": "Clipyard â€” a focused desktop editor for short-form video.",
+  "license": "MIT",
+  "description": "Clipyard — a focused desktop editor for short-form video.",
   "type": "module",
   "scripts": {
     "dev": "vite",

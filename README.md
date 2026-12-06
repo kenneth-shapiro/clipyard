@@ -298,3 +298,9 @@ keyboard or inspector alternative.
 - Animated GIF and TIFF can't be imported (GIF export works); anamorphic (non-square-pixel) video is
   treated as square.
 - Exports are limited to 400 layers (clips + captions + text) and 3 hours.
+
+## License
+
+Clipyard is released under the [MIT License](LICENSE). The Windows installer also ships FFmpeg, a
+separate program under the GNU GPL; its license and source links are installed next to it in the
+`ffmpeg` folder.
