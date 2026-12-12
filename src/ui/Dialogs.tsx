@@ -30,6 +30,7 @@ import {
 } from '../state/store';
 import { Segmented, TimecodeInput, Toggle } from './fields';
 import { IconCheck, IconClose, IconExport, IconFolder, IconPlay, IconWarning } from './icons';
+import { isMac } from './platform';
 import { loadExportFolder, saveExportFolder, setSingleKeyShortcuts, singleKeyShortcutsEnabled } from './prefs';
 
 /** Modal shell with focus trap, Escape to close and focus restore. */
@@ -93,8 +94,9 @@ const ENCODER_LABELS: Record<EncoderChoice, string> = {
   nvidia: 'NVIDIA graphics (NVENC) — fastest',
   amd: 'AMD graphics (AMF)',
   intel: 'Intel graphics (Quick Sync)',
+  apple: 'Apple (VideoToolbox)',
 };
-const ENCODER_PREFIX: Record<Exclude<EncoderChoice, 'auto' | 'software'>, string> = { nvidia: 'nvenc', amd: 'amf', intel: 'qsv' };
+const ENCODER_PREFIX: Record<Exclude<EncoderChoice, 'auto' | 'software'>, string> = { nvidia: 'nvenc', amd: 'amf', intel: 'qsv', apple: 'videotoolbox' };
 const RESOLUTIONS: Array<{ value: ExportResolution; label: string }> = [
   { value: 'project', label: 'Project size' },
   { value: 720, label: '720p' },
@@ -272,7 +274,7 @@ export function ExportDialog() {
   const progress = ex.job?.progress ?? 0;
   const elapsed = ex.startedAt ? (now - ex.startedAt) / 1000 : 0;
   const eta = progress > 0.03 ? (elapsed / progress) * (1 - progress) : null;
-  const encoderLabel = encoder.includes('nvenc') ? 'NVIDIA graphics' : encoder.includes('amf') ? 'AMD graphics' : encoder.includes('qsv') ? 'Intel graphics' : 'software';
+  const encoderLabel = encoder.includes('nvenc') ? 'NVIDIA graphics' : encoder.includes('amf') ? 'AMD graphics' : encoder.includes('qsv') ? 'Intel graphics' : encoder.includes('videotoolbox') ? 'Apple VideoToolbox' : 'software';
   const showSettings = !running && !done;
   const failed = !running && !done && (ex.phase === 'failed' || ex.phase === 'cancelled');
   const mainOut = done?.find((d) => d.kind === 'video' || d.kind === 'gif') ?? done?.[0];
@@ -656,6 +658,15 @@ function ExportSection({
   );
 }
 
+/** The shortcut table's keys as a Mac shows them: "Ctrl + Shift + D" → "⇧⌘D", "Alt + ↑" → "⌥↑". */
+export function macKeys(keys: string): string {
+  return keys
+    .replace(/Ctrl \+ Shift \+ /g, '⇧⌘')
+    .replace(/Ctrl \+ /g, '⌘')
+    .replace(/Alt \+ /g, '⌥')
+    .replace(/Shift \+ /g, '⇧');
+}
+
 const SHORTCUTS: Array<[string, string]> = [
   ['Space', 'Play / pause'],
   ['← / →', 'Step one frame (Shift: one second)'],
@@ -696,14 +707,14 @@ export function ShortcutsDialog() {
             setSingle(v);
             setSingleKeyShortcuts(v);
           }}
-          hint="Turn off if you use speech input or find accidental key presses disruptive. Arrow keys, Delete and Ctrl shortcuts keep working."
+          hint={`Turn off if you use speech input or find accidental key presses disruptive. Arrow keys, Delete and ${isMac ? '⌘' : 'Ctrl'} shortcuts keep working.`}
         />
         <table className="shortcuts">
           <tbody>
             {SHORTCUTS.map(([k, d]) => (
               <tr key={k}>
                 <th scope="row">
-                  <kbd>{k}</kbd>
+                  <kbd>{isMac ? macKeys(k) : k}</kbd>
                 </th>
                 <td>{d}</td>
               </tr>

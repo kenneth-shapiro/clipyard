@@ -506,6 +506,27 @@ fn video_codec_args(plan: &RenderPlan, tools: &FfmpegTools) -> (String, Vec<OsSt
                 push(&mut a, &["-tag:v", "hvc1"]);
             }
         }
+        "h264_videotoolbox" | "hevc_videotoolbox" => {
+            // VideoToolbox's `-q:v` constant-quality mode only exists on Apple Silicon, so always
+            // give it a bitrate: the chosen one, or a size-based figure for the quality preset.
+            match &rate {
+                Some((b, max, _)) => push(&mut a, &["-b:v", b, "-maxrate", max]),
+                None => {
+                    let bpp = match q {
+                        "high" => 0.12,
+                        "draft" => 0.04,
+                        _ => 0.075,
+                    } * if enc == "hevc_videotoolbox" { 0.65 } else { 1.0 };
+                    let mbps = (plan.width as f64 * plan.height as f64 * plan.fps as f64 * bpp / 1e6).max(0.5);
+                    push(&mut a, &["-b:v", &format!("{mbps:.2}M")]);
+                }
+            }
+            if enc == "h264_videotoolbox" {
+                push(&mut a, &["-profile:v", "high"]);
+            } else {
+                push(&mut a, &["-tag:v", "hvc1"]);
+            }
+        }
         _ => push(&mut a, &["-q:v", "3"]),
     }
     let pix = if enc.ends_with("_qsv") { "nv12" } else { "yuv420p" };
@@ -1221,6 +1242,24 @@ mod tests {
         assert!(g.contains("scale=136:240:flags=area,gblur=sigma=6.8000,scale=3414:1920:flags=bilinear"), "blurred fill");
         // fill + layer + mask PNG + audio + overlay
         assert_eq!(c.args.iter().filter(|a| a.to_string_lossy() == "-i").count(), 5);
+    }
+
+    #[test]
+    fn videotoolbox_args() {
+        let mut p = plan();
+        p.output.encoder = "hevc_videotoolbox".into();
+        p.output.bitrate_mbps = None;
+        let a = args_of(&compile_graph(&p));
+        assert!(a.windows(2).any(|w| w == ["-c:v", "hevc_videotoolbox"]));
+        assert!(a.windows(2).any(|w| w[0] == "-b:v" && w[1].ends_with('M')));
+        assert!(a.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+        assert!(a.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        p.output.encoder = "h264_videotoolbox".into();
+        p.output.bitrate_mbps = Some(8.0);
+        let a = args_of(&compile_graph(&p));
+        assert!(a.windows(2).any(|w| w == ["-b:v", "8.00M"]));
+        assert!(a.windows(2).any(|w| w == ["-profile:v", "high"]));
+        assert!(!a.iter().any(|x| x == "hvc1"));
     }
 
     #[test]

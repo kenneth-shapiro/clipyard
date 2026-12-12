@@ -3,6 +3,7 @@ import { placeRect, rotatedRect } from '../model/composition';
 import { dimensionsFor, resolutionOf, resolutionOptions, type ResolutionPreset } from '../model/doc';
 import { ADJUST_GROUPS, adjustRange, FILTERS, spillType } from '../model/look';
 import * as ops from '../model/ops';
+import { shortcut } from './platform';
 import { formatSeconds, formatTimecode } from '../model/ticks';
 import type {
   AdjustmentItem,
@@ -358,22 +359,22 @@ function ClipInspector({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
         <button className="icon-btn" onClick={splitAtPlayhead} aria-label="Split at playhead" title="Split at playhead (S)">
           <IconSplit />
         </button>
-        <button className="icon-btn" onClick={() => reorderSelection(-1)} aria-label="Swap with previous clip" title="Swap with previous clip (Ctrl+Left)">
+        <button className="icon-btn" onClick={() => reorderSelection(-1)} aria-label="Swap with previous clip" title={`Swap with previous clip (${shortcut('Ctrl+Left')})`}>
           <IconChevronLeft />
         </button>
-        <button className="icon-btn" onClick={() => reorderSelection(1)} aria-label="Swap with next clip" title="Swap with next clip (Ctrl+Right)">
+        <button className="icon-btn" onClick={() => reorderSelection(1)} aria-label="Swap with next clip" title={`Swap with next clip (${shortcut('Ctrl+Right')})`}>
           <IconChevronRight />
         </button>
-        <button className="icon-btn" onClick={() => moveSelectionToTrack(-1)} aria-label="Move to track above" title="Move to track above (Alt+Up)">
+        <button className="icon-btn" onClick={() => moveSelectionToTrack(-1)} aria-label="Move to track above" title={`Move to track above (${shortcut('Alt+Up')})`}>
           <IconArrowUp />
         </button>
-        <button className="icon-btn" onClick={() => moveSelectionToTrack(1)} aria-label="Move to track below" title="Move to track below (Alt+Down)">
+        <button className="icon-btn" onClick={() => moveSelectionToTrack(1)} aria-label="Move to track below" title={`Move to track below (${shortcut('Alt+Down')})`}>
           <IconArrowDown />
         </button>
-        <button className="icon-btn" onClick={duplicateSelection} aria-label="Duplicate clip" title="Duplicate (Ctrl+D)">
+        <button className="icon-btn" onClick={duplicateSelection} aria-label="Duplicate clip" title={`Duplicate (${shortcut('Ctrl+D')})`}>
           ⧉
         </button>
-        <button className="icon-btn" onClick={() => deleteSelection(true)} aria-label="Ripple delete" title="Delete and close gap (Shift+Delete)">
+        <button className="icon-btn" onClick={() => deleteSelection(true)} aria-label="Ripple delete" title={`Delete and close gap (${shortcut('Shift+Delete')})`}>
           <IconRipple />
         </button>
         <button className="icon-btn danger" onClick={() => deleteSelection(false)} aria-label="Delete clip" title="Delete (Delete)">
@@ -1244,7 +1245,7 @@ function AudioTab({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
                   <button className="btn small" onClick={() => select({ kind: 'clip', id: sourceVideo.id })}>
                     Select its video
                   </button>
-                  <button className="btn small" onClick={() => reattachClipAudio(clip.id)} title="Put this sound back into its video clip (Ctrl+Shift+D)">
+                  <button className="btn small" onClick={() => reattachClipAudio(clip.id)} title={`Put this sound back into its video clip (${shortcut('Ctrl+Shift+D')})`}>
                     Re-attach to video
                   </button>
                 </>
@@ -1262,12 +1263,12 @@ function AudioTab({ doc, clip }: { doc: ProjectDoc; clip: Clip }) {
                       Select its sound
                     </button>
                   )}
-                  <button className="btn small" onClick={() => reattachClipAudio(clip.id)} title="Put the sound back into this clip (Ctrl+Shift+D)">
+                  <button className="btn small" onClick={() => reattachClipAudio(clip.id)} title={`Put the sound back into this clip (${shortcut('Ctrl+Shift+D')})`}>
                     Re-attach sound
                   </button>
                 </>
               ) : (
-                <button className="btn small" onClick={() => detachClipAudio(clip.id)} title="Move this clip's sound onto its own audio clip (Ctrl+Shift+D)">
+                <button className="btn small" onClick={() => detachClipAudio(clip.id)} title={`Move this clip's sound onto its own audio clip (${shortcut('Ctrl+Shift+D')})`}>
                   Detach sound
                 </button>
               )}
@@ -1425,7 +1426,7 @@ function TextArea({ label, value, onCommit }: { label: string; value: string; on
         }}
       />
       <p className="field-hint">
-        {text.length}/{ops.MAX_TEXT_LENGTH} · Ctrl+Enter to apply
+        {text.length}/{ops.MAX_TEXT_LENGTH} · {shortcut('Ctrl+Enter')} to apply
       </p>
     </div>
   );
@@ -1469,7 +1470,7 @@ function TextInspector({ doc, t }: { doc: ProjectDoc; t: TextOverlay }) {
         <h2>{t.text.split('\n')[0]}</h2>
       </header>
       <div className="insp-toolbar" role="toolbar" aria-label="Text actions">
-        <button className="icon-btn" onClick={duplicateSelection} aria-label="Duplicate text" title="Duplicate (Ctrl+D)">
+        <button className="icon-btn" onClick={duplicateSelection} aria-label="Duplicate text" title={`Duplicate (${shortcut('Ctrl+D')})`}>
           ⧉
         </button>
         <button className="icon-btn danger" onClick={() => deleteSelection(false)} aria-label="Delete text" title="Delete (Delete)">

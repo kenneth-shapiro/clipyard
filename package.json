@@ -15,7 +15,8 @@
     "app:dev": "tauri dev",
     "app:build": "tauri build --no-bundle",
     "app:build:test": "tauri build --no-bundle --features test-hooks",
-    "app:bundle": "node scripts/stage-ffmpeg.mjs && tauri build --config src-tauri/tauri.bundle.json"
+    "app:bundle": "node scripts/stage-ffmpeg.mjs && tauri build --config src-tauri/tauri.bundle.json",
+    "app:bundle:mac": "node scripts/stage-ffmpeg.mjs && node scripts/stage-whisper.mjs && tauri build --target aarch64-apple-darwin --config src-tauri/tauri.bundle.macos.json"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.1.1",

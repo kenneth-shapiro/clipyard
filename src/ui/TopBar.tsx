@@ -4,6 +4,7 @@ import * as ops from '../model/ops';
 import { closeProject, docOf, isDirty, openExport, redo, revealProject, saveProject, saveProjectAs, select, store, undo, useEditor, apply } from '../state/store';
 import { IconExport, IconHome, IconKeyboard, IconRedo, IconSave, IconUndo } from './icons';
 import { Wordmark } from './Logo';
+import { shortcut } from './platform';
 
 export function TopBar() {
   const doc = useEditor(docOf)!;
@@ -60,10 +61,10 @@ export function TopBar() {
         )}
       </div>
       <div className="topbar-actions">
-        <button className="icon-btn" onClick={undo} disabled={!u} aria-label={u ? `Undo ${u}` : 'Nothing to undo'} title={u ? `Undo ${u} (Ctrl+Z)` : 'Nothing to undo'}>
+        <button className="icon-btn" onClick={undo} disabled={!u} aria-label={u ? `Undo ${u}` : 'Nothing to undo'} title={u ? `Undo ${u} (${shortcut('Ctrl+Z')})` : 'Nothing to undo'}>
           <IconUndo />
         </button>
-        <button className="icon-btn" onClick={redo} disabled={!r} aria-label={r ? `Redo ${r}` : 'Nothing to redo'} title={r ? `Redo ${r} (Ctrl+Shift+Z)` : 'Nothing to redo'}>
+        <button className="icon-btn" onClick={redo} disabled={!r} aria-label={r ? `Redo ${r}` : 'Nothing to redo'} title={r ? `Redo ${r} (${shortcut('Ctrl+Shift+Z')})` : 'Nothing to redo'}>
           <IconRedo />
         </button>
         <span className="divider" aria-hidden="true" />
@@ -73,11 +74,11 @@ export function TopBar() {
         <button
           className="btn"
           onClick={(e) => void (e.shiftKey ? saveProjectAs() : saveProject())}
-          title="Save (Ctrl+S) · Shift-click or Ctrl+Shift+S to save as"
+          title={`Save (${shortcut('Ctrl+S')}) · Shift-click or ${shortcut('Ctrl+Shift+S')} to save as`}
         >
           <IconSave /> Save{dirty && <span className="dot" aria-hidden="true" />}
         </button>
-        <button className="btn primary" onClick={openExport} disabled={doc.project.durationTicks === 0} title="Export video (Ctrl+E)">
+        <button className="btn primary" onClick={openExport} disabled={doc.project.durationTicks === 0} title={`Export video (${shortcut('Ctrl+E')})`}>
           <IconExport /> Export
         </button>
       </div>
