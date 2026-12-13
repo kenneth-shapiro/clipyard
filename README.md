@@ -50,6 +50,11 @@ Not included (yet): automatic background removal (without a green screen), text 
   page, each pinned to a SHA-256 and checked before use, into `%LOCALAPPDATA%\app.clipyard.editor\speech`.
   Recognition runs on this computer; no sound is uploaded.
 - To build: Node.js 20+, Rust stable (MSVC toolchain), Visual Studio C++ build tools (2019 or later).
+- **macOS** (Apple Silicon, macOS 13 or later): the `.dmg` is self-contained, with a static FFmpeg and
+  whisper.cpp inside, so there is nothing to install. To build it you also need Xcode command line tools
+  (`xcode-select --install`) and CMake (`brew install cmake`). The Mac app is built from source and by CI; it is
+  not yet tested as thoroughly as the Windows one. Auto captions on the Mac use the bundled whisper.cpp
+  (Metal) and download only the models.
 
 ## Run and build
 
@@ -97,6 +102,37 @@ uninstaller. It is unsigned, so SmartScreen asks for **More info → Run anyway*
 ```powershell
 npm run app:bundle
 ```
+
+### macOS
+
+On an Apple Silicon Mac, with Node.js 20+, Rust stable, Xcode command line tools and CMake:
+
+```sh
+npm install
+npm run app:bundle:mac
+```
+
+It downloads a pinned static FFmpeg build (ffmpeg.martin-riedl.de, SHA-256 checked) into
+`src-tauri/ffmpeg/`, builds whisper.cpp `b5907` from its pinned source archive (static, Metal) into
+`src-tauri/whisper/` (both git-ignored), then writes `Clipyard.app` and a `.dmg` under
+`target/aarch64-apple-darwin/release/bundle/` (`macos/` and `dmg/`). Inside the app,
+`Contents/Resources/ffmpeg/` holds `ffmpeg`, `ffprobe`, the GPL license and a README with source links, and
+`Contents/Resources/whisper/` holds `whisper-cli` and `whisper-vad-speech-segments`. `npm run app:dev` and
+`npm run app:build` work as on Windows, with FFmpeg from `PATH` (`brew install ffmpeg`).
+
+The app is only ad-hoc signed, not notarized, so Gatekeeper blocks it the first time ("Clipyard can't be
+opened because Apple cannot check it for malicious software"). Drag it to Applications, try to open it once,
+then go to **System Settings → Privacy & Security**, scroll to the message about Clipyard and click **Open
+Anyway**. Alternatively, run `xattr -dr com.apple.quarantine /Applications/Clipyard.app`. This is needed
+once per download. What to check on a real Mac is listed in [docs/mac-testing.md](docs/mac-testing.md).
+
+### Continuous integration
+
+`.github/workflows/build.yml` runs on every push and pull request to `main`, on Windows and on an Apple
+Silicon Mac runner: type check, `vitest`, `cargo test -p clipyard-core`, then the installer (`app:bundle`) and
+the dmg (`app:bundle:mac`), uploaded as workflow artifacts. Pushing a tag such as `v0.1.0` also attaches both
+to a draft GitHub release for that tag. The speech end-to-end test skips itself in CI (it needs
+`CLIPYARD_SPEECH_DIR`).
 
 ## Output format and media engine
 
@@ -270,7 +306,8 @@ keyboard or inspector alternative.
 
 ## Known limits
 
-- Windows only has been built and tested. macOS/Linux should build with Tauri but are unverified.
+- Windows is built and tested end to end. The macOS build (Apple Silicon) is built and unit-tested in CI
+  but hasn't been run on a real Mac yet — see [docs/mac-testing.md](docs/mac-testing.md). Linux is unverified.
 - Storage exhaustion is verified with the simulation hooks, not by filling a real disk.
 - Playback in Media Player was checked by watching the picture; audio there was confirmed by ffprobe
   and the sync analysis, not by ear.
@@ -303,4 +340,6 @@ keyboard or inspector alternative.
 
 Clipyard is released under the [MIT License](LICENSE). The Windows installer also ships FFmpeg, a
 separate program under the GNU GPL; its license and source links are installed next to it in the
-`ffmpeg` folder.
+`ffmpeg` folder. The Mac app ships a static FFmpeg build (GPL, with libx264) the same way, in
+`Contents/Resources/ffmpeg`, and whisper.cpp (MIT, `whisper-cli` and `whisper-vad-speech-segments`) in
+`Contents/Resources/whisper` with its license.

@@ -7,3 +7,4 @@ src-tauri/gen/
 app/
 exports/
 src-tauri/ffmpeg/
+src-tauri/whisper/

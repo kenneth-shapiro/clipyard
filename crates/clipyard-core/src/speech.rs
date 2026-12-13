@@ -2,6 +2,10 @@
 //! program, as it does FFmpeg. The engine and the speech models are downloaded once, when the user
 //! asks for them, into Clipyard's data folder; every download is pinned by size and SHA-256 and
 //! checked before it is used. Recognition runs on this computer: no audio leaves it.
+//!
+//! On Windows the engine is downloaded too. On macOS (and other systems) it ships inside the app
+//! (`Contents/Resources/whisper`, built with Metal) or sits in the folder named by the
+//! `CLIPYARD_WHISPER` environment variable, so only the models are downloaded.
 
 use crate::disk;
 use crate::error::{CoreError, CoreResult};
@@ -27,12 +31,13 @@ pub struct Download {
     pub sha256: &'static str,
 }
 
-/// whisper.cpp's Windows build (CPU) from the project's GitHub releases.
+/// whisper.cpp's Windows build (CPU) from the project's GitHub releases. Only used on Windows.
 pub const ENGINE: Download = Download {
     url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
     size: 9_168_428,
     sha256: "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
 };
+#[cfg(windows)]
 const ENGINE_DIR: &str = "whisper-b5907";
 
 /// Silero voice-activity model (whisper.cpp's format): finds the stretches with speech, so words
@@ -112,13 +117,60 @@ fn exe_name(name: &str) -> String {
     }
 }
 
-/// The installed `whisper-cli` inside the speech folder.
+/// Where to look for the bundled engine (macOS, Linux): the folder named by `CLIPYARD_WHISPER`
+/// when set (and non-empty), otherwise `../Resources/whisper` (inside a macOS app bundle) and
+/// `whisper` next to the executable.
+#[cfg_attr(windows, allow(dead_code))]
+fn engine_search_dirs(env: Option<OsString>, exe: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(e) = env.filter(|e| !e.is_empty()) {
+        return vec![PathBuf::from(e)];
+    }
+    match exe.and_then(|e| e.parent()) {
+        Some(d) => vec![d.join("..").join("Resources").join("whisper"), d.join("whisper")],
+        None => Vec::new(),
+    }
+}
+
+/// The first of `candidates` holding both engine programs, else the first one (so messages and
+/// status still point somewhere sensible).
+#[cfg_attr(windows, allow(dead_code))]
+fn pick_engine_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|d| d.join(exe_name("whisper-cli")).is_file() && d.join(exe_name("whisper-vad-speech-segments")).is_file())
+        .or_else(|| candidates.first())
+        .cloned()
+}
+
+/// The folder with `whisper-cli` and `whisper-vad-speech-segments`.
+#[cfg(windows)]
+fn engine_bin_dir(dir: &Path) -> PathBuf {
+    dir.join(ENGINE_DIR).join("Release")
+}
+
+#[cfg(not(windows))]
+fn engine_bin_dir(_dir: &Path) -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    pick_engine_dir(&engine_search_dirs(std::env::var_os("CLIPYARD_WHISPER"), exe.as_deref())).unwrap_or_else(|| PathBuf::from("whisper"))
+}
+
+/// The `whisper-cli` to run: inside the speech folder on Windows, the bundled one elsewhere.
 pub fn engine_exe(dir: &Path) -> PathBuf {
-    dir.join(ENGINE_DIR).join("Release").join(exe_name("whisper-cli"))
+    engine_bin_dir(dir).join(exe_name("whisper-cli"))
 }
 
 fn vad_exe(dir: &Path) -> PathBuf {
-    dir.join(ENGINE_DIR).join("Release").join(exe_name("whisper-vad-speech-segments"))
+    engine_bin_dir(dir).join(exe_name("whisper-vad-speech-segments"))
+}
+
+/// Bytes the engine itself still needs to download (not counting the voice model): the Windows
+/// zip; nothing where the engine is bundled.
+pub fn engine_download_size() -> u64 {
+    if cfg!(windows) {
+        ENGINE.size
+    } else {
+        0
+    }
 }
 
 fn vad_path(dir: &Path) -> PathBuf {
@@ -145,7 +197,7 @@ fn model_installed(dir: &Path, m: &SpeechModel) -> bool {
 pub fn status(dir: &Path) -> SpeechStatus {
     SpeechStatus {
         engine_installed: engine_installed(dir),
-        engine_size_bytes: ENGINE.size + VAD_MODEL.size,
+        engine_size_bytes: engine_download_size() + VAD_MODEL.size,
         models: MODELS
             .iter()
             .map(|m| ModelStatus { id: m.id.into(), name: m.name.into(), note: m.note.into(), size_bytes: m.download.size, installed: model_installed(dir, m) })
@@ -244,7 +296,22 @@ fn download(d: &Download, dest: &Path, what: &str, cancel: &AtomicBool, mut on_p
     Ok(())
 }
 
+/// Make sure the speech engine and its voice-activity model are ready (once). Where the engine is
+/// bundled with the app, only the voice model is downloaded.
+#[cfg(not(windows))]
+pub fn install_engine(dir: &Path, cancel: &AtomicBool, mut on_progress: impl FnMut(f64)) -> CoreResult<()> {
+    if !(engine_exe(dir).is_file() && vad_exe(dir).is_file()) {
+        return Err(CoreError::NotFound("The speech engine that comes with Clipyard is missing. Reinstall Clipyard to use auto captions.".into()));
+    }
+    if !std::fs::metadata(vad_path(dir)).map(|m| m.len() == VAD_MODEL.size).unwrap_or(false) {
+        download(&VAD_MODEL, &vad_path(dir), "voice detection model", cancel, &mut on_progress)?;
+    }
+    on_progress(1.0);
+    Ok(())
+}
+
 /// Download and unpack the speech engine and its voice-activity model (once).
+#[cfg(windows)]
 pub fn install_engine(dir: &Path, cancel: &AtomicBool, mut on_progress: impl FnMut(f64)) -> CoreResult<()> {
     if engine_installed(dir) {
         on_progress(1.0);
@@ -704,6 +771,47 @@ mod tests {
         assert!(model(DEFAULT_MODEL).is_ok() && model("nope").is_err());
         let ids: std::collections::HashSet<_> = MODELS.iter().map(|m| m.id).collect();
         assert_eq!(ids.len(), MODELS.len());
+    }
+
+    #[test]
+    fn the_bundled_engine_is_found_beside_the_app_or_by_env() {
+        let root = std::env::temp_dir().join(format!("clipyard-eng-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("Clipyard.app").join("Contents").join("MacOS").join("clipyard");
+        let res = root.join("Clipyard.app").join("Contents").join("Resources").join("whisper");
+        let c = engine_search_dirs(None, Some(&exe));
+        assert_eq!(c.len(), 2);
+        assert!(c[0].ends_with(Path::new("MacOS").join("..").join("Resources").join("whisper")));
+        assert!(c[1].ends_with(Path::new("MacOS").join("whisper")));
+        // An explicit folder wins and is the only place looked at; empty counts as unset.
+        assert_eq!(engine_search_dirs(Some("/opt/w".into()), Some(&exe)), vec![PathBuf::from("/opt/w")]);
+        assert_eq!(engine_search_dirs(Some("".into()), Some(&exe)).len(), 2);
+        assert!(engine_search_dirs(None, None).is_empty());
+        assert_eq!(pick_engine_dir(&[]), None);
+        // Nothing installed: the first candidate. Both programs present: that folder.
+        assert_eq!(pick_engine_dir(&c), Some(c[0].clone()));
+        let beside = root.join("Clipyard.app").join("Contents").join("MacOS").join("whisper");
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::write(beside.join(exe_name("whisper-cli")), b"x").unwrap();
+        assert_eq!(pick_engine_dir(&c), Some(c[0].clone()), "one program isn't an engine");
+        std::fs::write(beside.join(exe_name("whisper-vad-speech-segments")), b"x").unwrap();
+        assert_eq!(pick_engine_dir(&c), Some(c[1].clone()));
+        std::fs::create_dir_all(&res).unwrap();
+        std::fs::write(res.join(exe_name("whisper-cli")), b"x").unwrap();
+        std::fs::write(res.join(exe_name("whisper-vad-speech-segments")), b"x").unwrap();
+        assert_eq!(pick_engine_dir(&c), Some(c[0].clone()), "the bundle's folder comes first");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_engine_download_is_only_promised_where_there_is_one() {
+        let s = status(&std::env::temp_dir().join("clipyard-no-such-speech-dir"));
+        if cfg!(windows) {
+            assert_eq!(s.engine_size_bytes, ENGINE.size + VAD_MODEL.size);
+        } else {
+            assert_eq!(engine_download_size(), 0);
+            assert_eq!(s.engine_size_bytes, VAD_MODEL.size, "only the small voice model is fetched");
+        }
     }
 
     #[test]

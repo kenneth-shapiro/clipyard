@@ -7,6 +7,7 @@
  */
 import { FULL_STATE, overlayMotionAt, overlayStateAt, type OverlayItem, type OverlayState, type Rect, type TextSpec } from '../model/composition';
 import type { TextStyle } from '../model/types';
+import { fillTextSpaced, measureSpaced, setLetterSpacing, strokeTextSpaced } from './canvasCompat';
 
 export const FONT_STACK = '"Segoe UI", "Segoe UI Variable", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif';
 
@@ -45,8 +46,8 @@ function measurer(): Ctx2D {
 
 function setFont(ctx: Ctx2D, font: string, letterSpacing: number) {
   ctx.font = font;
-  // Canvas letter spacing (Chromium); older engines ignore it.
-  (ctx as { letterSpacing?: string }).letterSpacing = `${letterSpacing}px`;
+  // Native canvas letter spacing where the engine has it (Chromium); drawn glyph by glyph elsewhere (WebKit).
+  setLetterSpacing(ctx, letterSpacing);
 }
 
 function wrap(ctx: Ctx2D, text: string, maxWidth: number): string[] {
@@ -60,16 +61,16 @@ function wrap(ctx: Ctx2D, text: string, maxWidth: number): string[] {
     let line = '';
     for (const word of words) {
       const candidate = line ? `${line} ${word}` : word;
-      if (ctx.measureText(candidate).width <= maxWidth) {
+      if (measureSpaced(ctx, candidate) <= maxWidth) {
         line = candidate;
         continue;
       }
       if (line) out.push(line);
       // Break a single over-long word by characters.
-      if (ctx.measureText(word).width > maxWidth) {
+      if (measureSpaced(ctx, word) > maxWidth) {
         let chunk = '';
         for (const ch of word) {
-          if (ctx.measureText(chunk + ch).width > maxWidth && chunk) {
+          if (measureSpaced(ctx, chunk + ch) > maxWidth && chunk) {
             out.push(chunk);
             chunk = ch;
           } else chunk += ch;
@@ -111,7 +112,7 @@ export function layoutText(spec: TextSpec): TextLayout {
   const margin = Math.ceil(Math.max(0, reach - Math.min(padX, padY), fs * 0.14 - Math.min(padX, padY)));
   const lines = wrap(ctx, spec.text, Math.max(fs, spec.maxWidth - padX * 2 - margin * 2));
   const lineHeight = Math.round(fs * (1.22 + s.lineSpacing / 100));
-  const textW = Math.max(1, ...lines.map((l) => ctx.measureText(l).width));
+  const textW = Math.max(1, ...lines.map((l) => measureSpaced(ctx, l)));
   const w = Math.ceil(textW) + padX * 2 + margin * 2;
   const h = Math.max(1, lines.length * lineHeight + padY * 2 + margin * 2);
   const x = Math.round(spec.anchorX - w / 2);
@@ -148,12 +149,12 @@ interface Piece {
 function linePieces(ctx: Ctx2D, layout: TextLayout, align: TextStyle['align']): Piece[][] {
   let word = 0;
   return layout.lines.map((line) => {
-    const lw = ctx.measureText(line).width;
+    const lw = measureSpaced(ctx, line);
     const x0 = align === 'left' ? layout.textX : align === 'right' ? layout.textX + layout.textW - lw : layout.textX + (layout.textW - lw) / 2;
     const out: Piece[] = [];
     for (const m of line.matchAll(/\S+/g)) {
-      const before = ctx.measureText(line.slice(0, m.index)).width;
-      out.push({ text: m[0], x: x0 + before, w: ctx.measureText(m[0]).width, word: word++ });
+      const before = measureSpaced(ctx, line.slice(0, m.index));
+      out.push({ text: m[0], x: x0 + before, w: measureSpaced(ctx, m[0]), word: word++ });
     }
     return out;
   });
@@ -188,7 +189,7 @@ export function drawText(ctx: Ctx2D, spec: TextSpec, layout: TextLayout, state: 
   const visible: Array<{ text: string; x: number; y: number; w: number; word: number }> = [];
   layout.lines.forEach((line, i) => {
     if (plain) {
-      const lw = ctx.measureText(line).width;
+      const lw = measureSpaced(ctx, line);
       const x = s.align === 'left' ? layout.textX : s.align === 'right' ? layout.textX + layout.textW - lw : layout.textX + (layout.textW - lw) / 2;
       visible.push({ text: line, x, y: lineY(i), w: lw, word: -1 });
       return;
@@ -201,7 +202,7 @@ export function drawText(ctx: Ctx2D, spec: TextSpec, layout: TextLayout, state: 
         if (chars.length > budget) text = chars.slice(0, budget).join('');
         budget -= Array.from(text).length;
       } else if (state.reveal?.unit === 'word') budget -= 1;
-      visible.push({ text, x: p.x, y: lineY(i), w: text === p.text ? p.w : ctx.measureText(text).width, word: p.word });
+      visible.push({ text, x: p.x, y: lineY(i), w: text === p.text ? p.w : measureSpaced(ctx, text), word: p.word });
     }
   });
 
@@ -232,14 +233,14 @@ export function drawText(ctx: Ctx2D, spec: TextSpec, layout: TextLayout, state: 
     ctx.strokeStyle = s.stroke.color;
     ctx.lineWidth = e.stroke;
     for (const v of visible) {
-      ctx.strokeText(v.text, v.x, v.y);
+      strokeTextSpaced(ctx, v.text, v.x, v.y);
       if (s.underline) ctx.strokeRect(v.x, v.y + fs * 0.42, v.w, Math.max(1, Math.round(fs * 0.06)));
     }
     ctx.shadowColor = 'transparent';
   }
   for (const v of visible) {
     ctx.fillStyle = colorOf(v.word);
-    ctx.fillText(v.text, v.x, v.y);
+    fillTextSpaced(ctx, v.text, v.x, v.y);
     if (s.underline) underline(v);
   }
   ctx.restore();

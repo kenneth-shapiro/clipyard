@@ -1,5 +1,5 @@
 /**
- * Fonts for text: common Windows fonts and popular free fonts, each listed only when it is
+ * Fonts for text: common Windows and macOS fonts and popular free fonts, each listed only when it is
  * installed on this computer (checked by measuring it against fallback fonts). The export draws
  * text with the same webview, so a font that shows here also exports.
  */
@@ -30,6 +30,33 @@ const CANDIDATES = [
   'Times New Roman',
   'Trebuchet MS',
   'Verdana',
+  // Common macOS fonts. (SF Pro isn't reachable by name; the default entry uses the system font.)
+  'American Typewriter',
+  'Arial Rounded MT Bold',
+  'Avenir',
+  'Avenir Next',
+  'Avenir Next Condensed',
+  'Baskerville',
+  'Big Caslon',
+  'Bradley Hand',
+  'Brush Script MT',
+  'Chalkboard SE',
+  'Chalkduster',
+  'Charter',
+  'Cochin',
+  'Copperplate',
+  'Didot',
+  'Futura',
+  'Gill Sans',
+  'Helvetica Neue',
+  'Hoefler Text',
+  'Marker Felt',
+  'Menlo',
+  'Noteworthy',
+  'Optima',
+  'Papyrus',
+  'Rockwell',
+  'Snell Roundhand',
   // Popular free fonts people install.
   'Anton',
   'Archivo Black',
@@ -66,7 +93,7 @@ function installed(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingConte
   return false;
 }
 
-/** Fonts installed here, alphabetically (Clipyard's default, Segoe UI, is offered separately). */
+/** Fonts installed here, alphabetically (Clipyard's default font is offered separately). */
 export function availableFonts(): string[] {
   if (cached) return cached;
   try {

@@ -6,6 +6,7 @@
  * Coordinates: the mask is drawn over the clip's cropped picture, `w`×`h` pixels.
  */
 import type { Mask } from '../model/types';
+import { blurContext, canvasFilterSupported, scratchContext } from './canvasCompat';
 import { FONT_STACK } from './textRaster';
 
 type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -78,24 +79,44 @@ function fillMaskText(ctx: Ctx2D, mask: Mask, w: number, h: number) {
   ctx.fillText(text, 0, 0);
 }
 
-/** Draw the mask (white, alpha = coverage) into a cleared `w`×`h` context. */
-export function drawMask(ctx: Ctx2D, mask: Mask, w: number, h: number): void {
-  ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-  const sigma = maskFeatherPx(mask, w, h);
+/** The shape itself, white, sharp, in the current transform. */
+function paintShape(ctx: Ctx2D, mask: Mask, w: number, h: number) {
   ctx.fillStyle = '#ffffff';
-  if (mask.invert) {
-    ctx.fillRect(0, 0, w, h);
-    ctx.globalCompositeOperation = 'destination-out';
-  }
-  ctx.filter = sigma >= 0.3 ? `blur(${sigma.toFixed(2)}px)` : 'none';
   ctx.translate(mask.x * w, mask.y * h);
   ctx.rotate((mask.rotation * Math.PI) / 180);
   if (mask.shape === 'text') fillMaskText(ctx, mask, w, h);
   else {
     shapePath(ctx, mask, w, h);
     ctx.fill();
+  }
+}
+
+/**
+ * Draw the mask (white, alpha = coverage) into a cleared `w`×`h` context (pixels = mask units;
+ * any transform already on `ctx` is replaced).
+ */
+export function drawMask(ctx: Ctx2D, mask: Mask, w: number, h: number): void {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const sigma = maskFeatherPx(mask, w, h);
+  const feather = sigma >= 0.3;
+  ctx.fillStyle = '#ffffff';
+  if (mask.invert) {
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'destination-out';
+  }
+  if (feather && !canvasFilterSupported()) {
+    // WebKit ignores ctx.filter: draw the sharp shape aside, blur its pixels, then use that.
+    const sw = Math.max(1, Math.ceil(w));
+    const sh = Math.max(1, Math.ceil(h));
+    const s = scratchContext(sw, sh);
+    paintShape(s, mask, w, h);
+    blurContext(s, sigma);
+    ctx.drawImage(s.canvas, 0, 0);
+  } else {
+    ctx.filter = feather ? `blur(${sigma.toFixed(2)}px)` : 'none';
+    paintShape(ctx, mask, w, h);
   }
   ctx.restore();
 }

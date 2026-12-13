@@ -21,7 +21,7 @@ pub const TRANSITION_KINDS: [&str; 6] = ["crossfade", "dipBlack", "dipWhite", "s
 pub const DIRECTIONS: [&str; 4] = ["left", "right", "up", "down"];
 pub const MAX_KEYFRAMES: usize = 60;
 pub const MAX_KEYFRAME_OFFSET: i64 = 10_000_000;
-pub const VIDEO_ENCODERS: [&str; 9] = ["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "h264_amf", "hevc_amf", "h264_qsv", "hevc_qsv", "mpeg4"];
+pub const VIDEO_ENCODERS: [&str; 11] = ["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "h264_amf", "hevc_amf", "h264_qsv", "hevc_qsv", "h264_videotoolbox", "hevc_videotoolbox", "mpeg4"];
 pub const FORMATS: [&str; 5] = ["mp4", "mp3", "wav", "m4a", "gif"];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]

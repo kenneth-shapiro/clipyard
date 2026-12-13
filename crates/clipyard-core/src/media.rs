@@ -87,6 +87,35 @@ const BROWSER_VIDEO: [&str; 4] = ["h264", "vp8", "vp9", "av1"];
 const BROWSER_AUDIO: [&str; 9] = ["aac", "mp3", "opus", "vorbis", "flac", "pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_u8"];
 const BROWSER_PIX: [&str; 3] = ["yuv420p", "yuvj420p", "nv12"];
 
+/// What WebKit (WKWebView on macOS, backed by AVFoundation) plays reliably: H.264 and HEVC in
+/// MP4/MOV. VP8/VP9/AV1 and WebM/Matroska depend on the macOS version and the Mac's hardware, so
+/// they get a preview copy. HEVC may be 10-bit (Main 10); H.264 may not (VideoToolbox has no
+/// High 10). Ogg, WebM and Matroska sound, and Opus/Vorbis/FLAC inside a video file, get a copy too.
+const WEBKIT_VIDEO: [&str; 2] = ["h264", "hevc"];
+const WEBKIT_AUDIO: [&str; 10] = ["aac", "mp3", "alac", "flac", "pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_s16be", "pcm_s24be", "pcm_u8"];
+const WEBKIT_AUDIO_IN_VIDEO: [&str; 8] = ["aac", "mp3", "alac", "pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_s16be", "pcm_s24be"];
+const WEBKIT_PIX: [&str; 3] = ["yuv420p", "yuvj420p", "nv12"];
+const WEBKIT_HEVC_10BIT_PIX: [&str; 2] = ["yuv420p10le", "p010le"];
+
+/// The engine that plays media in the preview: WebView2 (Chromium) on Windows (and the rules
+/// Linux has always used), WKWebView (WebKit) on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Webview {
+    Chromium,
+    WebKit,
+}
+
+/// The webview of the platform this was built for.
+pub const WEBVIEW: Webview = if cfg!(target_os = "macos") { Webview::WebKit } else { Webview::Chromium };
+
+/// Whether the webview plays an audio-only file (codec + ffprobe container name) as it is.
+fn audio_file_playable(codec: &str, format_name: &str, webview: Webview) -> bool {
+    match webview {
+        Webview::Chromium => BROWSER_AUDIO.contains(&codec) && ["mp3", "wav", "ogg", "flac", "mov", "mp4", "m4a", "webm"].iter().any(|f| format_name.contains(f)),
+        Webview::WebKit => WEBKIT_AUDIO.contains(&codec) && ["mp3", "wav", "flac", "mov", "mp4", "m4a"].iter().any(|f| format_name.contains(f)),
+    }
+}
+
 /// Largest picture the preview plays directly: 2560×1600 (1440p and below), which WebView2 decodes
 /// in hardware. Bigger footage gets a re-encoded preview copy.
 const MAX_PREVIEW_PIXELS: u64 = 2560 * 1600;
@@ -104,6 +133,8 @@ pub struct VideoTraits {
     /// ffprobe's container name, e.g. `mov,mp4,m4a,3gp,3g2,mj2` or `matroska,webm`.
     pub format_name: String,
     pub audio_codec: Option<String>,
+    /// The video stream's sample-entry tag, e.g. `hvc1`, `hev1`, `avc1` (empty when unknown).
+    pub codec_tag: String,
 }
 
 /// How the preview plays a video file.
@@ -118,8 +149,61 @@ pub enum PreviewPlan {
     Encode { width: u32, height: u32 },
 }
 
-/// Decide how the preview plays a video, with the reason shown when it needs a copy.
+/// Decide how this platform's preview plays a video, with the reason shown when it needs a copy.
 pub fn preview_plan(t: &VideoTraits) -> (PreviewPlan, Option<String>) {
+    preview_plan_for(t, WEBVIEW)
+}
+
+/// Decide how the preview plays a video in `webview`, with the reason shown when it needs a copy.
+pub fn preview_plan_for(t: &VideoTraits, webview: Webview) -> (PreviewPlan, Option<String>) {
+    match webview {
+        Webview::Chromium => chromium_plan(t),
+        Webview::WebKit => webkit_plan(t),
+    }
+}
+
+/// WebKit: H.264 and HEVC (8-bit, or 10-bit HEVC) in MP4/MOV play as they are. HEVC must be
+/// tagged `hvc1` (AVFoundation refuses `hev1`), so `hev1` files and MKVs holding H.264/HEVC are
+/// copied into an MP4 untouched; anything else is re-encoded. When in doubt, make a copy.
+fn webkit_plan(t: &VideoTraits) -> (PreviewPlan, Option<String>) {
+    let (w, h) = (t.width, t.height);
+    let large = (w as u64) * (h as u64) > MAX_PREVIEW_PIXELS;
+    let codec = t.codec.as_str();
+    let codec_ok = WEBKIT_VIDEO.contains(&codec);
+    let pix = t.pix_fmt.as_str();
+    let pix_ok = WEBKIT_PIX.contains(&pix) || (codec == "hevc" && WEBKIT_HEVC_10BIT_PIX.contains(&pix));
+    let f = t.format_name.as_str();
+    let container_ok = f.contains("mp4") || f.contains("mov");
+    let tag_ok = codec != "hevc" || t.codec_tag.eq_ignore_ascii_case("hvc1");
+    let audio = t.audio_codec.as_deref();
+    let reason = if large {
+        Some(format!("Large footage ({w}×{h})"))
+    } else if !codec_ok {
+        Some(format!("{} video can't be previewed directly", t.codec))
+    } else if !pix_ok {
+        Some(format!("{} pixels can't be previewed directly", t.pix_fmt))
+    } else if !container_ok {
+        Some("Container can't be previewed directly".to_string())
+    } else if !tag_ok {
+        Some("This HEVC file's packaging can't be previewed directly".to_string())
+    } else if let Some(a) = audio.filter(|a| !WEBKIT_AUDIO_IN_VIDEO.contains(a)) {
+        Some(format!("{a} audio can't be previewed directly"))
+    } else {
+        None
+    };
+    let plan = if reason.is_none() {
+        PreviewPlan::Original
+    } else if !large && codec_ok && pix_ok {
+        PreviewPlan::Remux { copy_audio: audio.map_or(true, |a| a == "aac" || a == "mp3") }
+    } else {
+        let (width, height) = encode_size(w, h);
+        PreviewPlan::Encode { width, height }
+    };
+    (plan, reason)
+}
+
+/// WebView2 (Chromium): H.264, VP8, VP9 and AV1, 8-bit 4:2:0, in MP4/MOV (or WebM, not H.264).
+fn chromium_plan(t: &VideoTraits) -> (PreviewPlan, Option<String>) {
     let (w, h) = (t.width, t.height);
     let large = (w as u64) * (h as u64) > MAX_PREVIEW_PIXELS;
     let codec_ok = BROWSER_VIDEO.contains(&t.codec.as_str());
@@ -177,6 +261,7 @@ fn traits_of(v: &serde_json::Value) -> Option<VideoTraits> {
         height: h,
         format_name: v["format"]["format_name"].as_str().unwrap_or("").to_string(),
         audio_codec: streams.iter().find(|s| s["codec_type"] == "audio").and_then(|a| a["codec_name"].as_str().map(String::from)),
+        codec_tag: vs["codec_tag_string"].as_str().unwrap_or("").to_string(),
     })
 }
 
@@ -282,9 +367,7 @@ pub fn probe(tools: &FfmpegTools, path: &Path) -> CoreResult<MediaInfo> {
         info.duration_sec = dur.ok_or_else(|| CoreError::Media("Couldn't determine how long this audio is. It may be damaged.".into()))?;
         info.kind = "audio".into();
         info.codec = codec.clone();
-        let playable = BROWSER_AUDIO.contains(&codec.as_str())
-            && ["mp3", "wav", "ogg", "flac", "mov", "mp4", "m4a", "webm"].iter().any(|f| format_name.contains(f));
-        if !playable {
+        if !audio_file_playable(&codec, &format_name, WEBVIEW) {
             info.needs_proxy = true;
             info.proxy_reason = Some(format!("{codec} audio can't be previewed directly"));
         }
@@ -569,6 +652,10 @@ pub fn make_proxy(tools: &FfmpegTools, info: &MediaInfo, cache: &Path, cancel: &
             let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
             disk::ensure_space(&dir, size + 64 * 1024 * 1024, "create a preview copy")?;
             let mut args: Vec<OsString> = vec!["-map".into(), "0:v:0".into(), "-map".into(), "0:a:0?".into(), "-c:v".into(), "copy".into()];
+            // WebKit only plays HEVC tagged hvc1 (FFmpeg writes hev1 unless told).
+            if traits.as_ref().is_some_and(|t| t.codec == "hevc") {
+                args.extend(["-tag:v".into(), "hvc1".into()]);
+            }
             args.extend(audio_args(copy_audio));
             if let Err(e) = run(args) {
                 if e.kind() == "cancelled" || e.kind() == "diskFull" {
@@ -816,7 +903,64 @@ mod tests {
     }
 
     fn traits(codec: &str, pix: &str, w: u32, h: u32, format: &str, audio: Option<&str>) -> VideoTraits {
-        VideoTraits { codec: codec.into(), pix_fmt: pix.into(), width: w, height: h, format_name: format.into(), audio_codec: audio.map(String::from) }
+        VideoTraits { codec: codec.into(), pix_fmt: pix.into(), width: w, height: h, format_name: format.into(), audio_codec: audio.map(String::from), codec_tag: String::new() }
+    }
+
+    /// The Windows (WebView2) rules, whatever platform the tests run on.
+    fn preview_plan(t: &VideoTraits) -> (PreviewPlan, Option<String>) {
+        preview_plan_for(t, Webview::Chromium)
+    }
+
+    fn tagged(mut t: VideoTraits, tag: &str) -> VideoTraits {
+        t.codec_tag = tag.into();
+        t
+    }
+
+    #[test]
+    fn windows_builds_use_the_chromium_rules() {
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(WEBVIEW, Webview::Chromium);
+        #[cfg(target_os = "macos")]
+        assert_eq!(WEBVIEW, Webview::WebKit);
+    }
+
+    #[test]
+    fn webkit_plays_h264_and_hevc_in_mp4_and_copies_the_rest() {
+        let wk = |t: VideoTraits| preview_plan_for(&t, Webview::WebKit);
+        let enc = |w, h| PreviewPlan::Encode { width: w, height: h };
+        // H.264 and hvc1-tagged HEVC (8- and 10-bit) in MP4/MOV play as they are.
+        assert_eq!(wk(traits("h264", "yuv420p", 1920, 1080, MP4, Some("aac"))), (PreviewPlan::Original, None));
+        assert_eq!(wk(tagged(traits("hevc", "yuv420p", 1080, 1920, MP4, Some("aac")), "hvc1")), (PreviewPlan::Original, None));
+        assert_eq!(wk(tagged(traits("hevc", "yuv420p10le", 2560, 1440, MP4, Some("aac")), "hvc1")).0, PreviewPlan::Original);
+        assert_eq!(wk(traits("h264", "yuv420p", 1920, 1080, MP4, Some("pcm_s16be"))).0, PreviewPlan::Original);
+        // HEVC tagged hev1 (or untagged) is repackaged untouched; so are MKVs holding H.264/HEVC.
+        let (plan, reason) = wk(tagged(traits("hevc", "yuv420p", 1920, 1080, MP4, Some("aac")), "hev1"));
+        assert_eq!(plan, PreviewPlan::Remux { copy_audio: true });
+        assert!(reason.is_some());
+        assert_eq!(wk(tagged(traits("hevc", "yuv420p10le", 1920, 1080, MKV, Some("opus")), "hev1")).0, PreviewPlan::Remux { copy_audio: false });
+        assert_eq!(wk(traits("h264", "yuv420p", 2560, 1440, MKV, Some("aac"))).0, PreviewPlan::Remux { copy_audio: true });
+        // Opus / Vorbis / FLAC / AC-3 sound in a video file is re-encoded to AAC.
+        for a in ["opus", "vorbis", "flac", "ac3"] {
+            assert_eq!(wk(traits("h264", "yuv420p", 1920, 1080, MP4, Some(a))).0, PreviewPlan::Remux { copy_audio: false }, "{a}");
+        }
+        // WebM / VP9 / AV1 / 10-bit H.264 / 4:2:2 HEVC / ProRes are re-encoded; large footage too.
+        assert_eq!(wk(traits("vp9", "yuv420p", 1920, 1080, MKV, Some("opus"))).0, enc(1920, 1080));
+        assert_eq!(wk(traits("av1", "yuv420p", 1920, 1080, MP4, Some("aac"))).0, enc(1920, 1080));
+        assert_eq!(wk(traits("h264", "yuv420p10le", 1920, 1080, MP4, None)).0, enc(1920, 1080));
+        assert_eq!(wk(tagged(traits("hevc", "yuv422p10le", 1920, 1080, MP4, None), "hvc1")).0, enc(1920, 1080));
+        assert_eq!(wk(traits("prores", "yuv422p10le", 1920, 1080, MP4, Some("pcm_s16le"))).0, enc(1920, 1080));
+        assert_eq!(wk(tagged(traits("hevc", "yuv420p", 3840, 2160, MP4, Some("aac")), "hvc1")).0, enc(1920, 1080));
+    }
+
+    #[test]
+    fn audio_files_play_directly_by_webview() {
+        assert!(audio_file_playable("opus", "ogg", Webview::Chromium));
+        assert!(!audio_file_playable("opus", "ogg", Webview::WebKit));
+        assert!(!audio_file_playable("vorbis", "ogg", Webview::WebKit));
+        assert!(!audio_file_playable("opus", "matroska,webm", Webview::WebKit));
+        for (c, f) in [("mp3", "mp3"), ("pcm_s16le", "wav"), ("flac", "flac"), ("aac", "mov,mp4,m4a,3gp,3g2,mj2"), ("alac", "mov,mp4,m4a,3gp,3g2,mj2")] {
+            assert!(audio_file_playable(c, f, Webview::WebKit), "{c} in {f}");
+        }
     }
 
     const MKV: &str = "matroska,webm";

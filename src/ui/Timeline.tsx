@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState, type PointerEvent as RPointerEvent, 
 import { animWindows } from '../model/animations';
 import { filterById, isNeutralAdjust } from '../model/look';
 import * as ops from '../model/ops';
+import { shortcut } from './platform';
 import { formatTimecode } from '../model/ticks';
 import type { AdjustmentItem, Asset, CaptionCue, Clip, ProjectDoc, TextOverlay, Track, TransitionKind } from '../model/types';
 import { backend } from '../platform/backend';
@@ -370,7 +371,7 @@ export function Timeline() {
         <button className="btn small" onClick={() => deleteSelection(false)} disabled={!selection} title="Delete selection (Delete)">
           <IconTrash size={16} /> Delete
         </button>
-        <button className="btn small" onClick={() => deleteSelection(true)} disabled={selection?.kind !== 'clip'} title="Delete and close the gap (Shift+Delete)">
+        <button className="btn small" onClick={() => deleteSelection(true)} disabled={selection?.kind !== 'clip'} title={`Delete and close the gap (${shortcut('Shift+Delete')})`}>
           <IconRipple size={16} /> Ripple delete
         </button>
         <button className="btn small" onClick={removeGaps} title="Close gaps on the selected clip's track, or on every track">

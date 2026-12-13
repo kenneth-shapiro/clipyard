@@ -4,9 +4,11 @@
 //! Clipyard.exe, or a user-installed one (e.g. `winget install Gyan.FFmpeg.Essentials`). Search order:
 //!   1. an explicit path chosen in the app (file or folder),
 //!   2. the `CLIPYARD_FFMPEG` environment variable,
-//!   3. the `ffmpeg` folder next to Clipyard.exe, then the exe's own folder,
+//!   3. the bundled copy (`ffmpeg` next to Clipyard.exe, or the Mac app's `Resources/ffmpeg`),
+//!      then the exe's own folder,
 //!   4. every folder on `PATH`,
-//!   5. the winget links/packages folders and `C:\ffmpeg\bin`.
+//!   5. on Mac/Linux, the Homebrew and MacPorts folders; on Windows, the winget links/packages
+//!      folders and `C:\ffmpeg\bin`.
 
 use crate::error::{CoreError, CoreResult};
 use serde::Serialize;
@@ -59,13 +61,24 @@ fn candidates() -> Vec<PathBuf> {
     if let Ok(p) = std::env::var("CLIPYARD_FFMPEG") {
         dirs.push(dir_of(Path::new(&p)));
     }
-    // The installer ships FFmpeg in an `ffmpeg` folder next to Clipyard.exe.
+    // The Windows installer ships FFmpeg in an `ffmpeg` folder next to Clipyard.exe; the Mac app
+    // keeps it in Clipyard.app/Contents/Resources/ffmpeg (the exe is in Contents/MacOS).
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         dirs.push(exe_dir.join("ffmpeg"));
+        if cfg!(target_os = "macos") {
+            dirs.push(exe_dir.join("..").join("Resources").join("ffmpeg"));
+        }
         dirs.push(exe_dir);
     }
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
+    }
+    // Apps opened from Finder don't get the shell's PATH, so look where Homebrew and MacPorts
+    // install it too.
+    if !cfg!(windows) {
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+            dirs.push(PathBuf::from(d));
+        }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let local = PathBuf::from(local);
@@ -151,13 +164,13 @@ fn describe(ffmpeg: PathBuf, ffprobe: PathBuf) -> CoreResult<FfmpegTools> {
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct EncoderSupport {
-    /// Working video encoders, software first (`libx264`, `libx265`, `h264_nvenc`, …).
+    /// Working video encoders, software first (`libx264`, `libx265`, `h264_nvenc`, `h264_videotoolbox`, …).
     pub video: Vec<String>,
     /// MP3 export (libmp3lame) is available.
     pub mp3: bool,
 }
 
-const VIDEO_CANDIDATES: [&str; 8] = ["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "h264_amf", "hevc_amf", "h264_qsv", "hevc_qsv"];
+const VIDEO_CANDIDATES: [&str; 10] = ["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "h264_amf", "hevc_amf", "h264_qsv", "hevc_qsv", "h264_videotoolbox", "hevc_videotoolbox"];
 
 fn listed_encoders(tools: &FfmpegTools) -> Vec<String> {
     command(&tools.ffmpeg)

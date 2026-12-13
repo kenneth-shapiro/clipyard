@@ -42,6 +42,7 @@ import type { LutTable } from '../render/effectsGL';
 import { rasterizeMask } from '../render/maskRaster';
 import type { PreviewEngine } from '../render/previewEngine';
 import { rasterizeTextForExport } from '../render/textExport';
+import { shortcut } from '../ui/platform';
 import { loadLookPresets, loadLutLibrary, loadProjectsFolder, saveLookPresets, saveLutLibrary, type LookPreset } from '../ui/prefs';
 
 // ───────────────────────────── tiny store ─────────────────────────────
@@ -432,7 +433,7 @@ async function autosaveNow() {
       try {
         await writeRecoveryFile(d, path);
         store.set({
-          autosaveError: `Couldn't save to “${baseName(path)}”: ${errorMessage(e)} Your edits are kept in a recovery copy — use Save as (Ctrl+Shift+S) to save them somewhere else.`,
+          autosaveError: `Couldn't save to “${baseName(path)}”: ${errorMessage(e)} Your edits are kept in a recovery copy — use Save as (${shortcut('Ctrl+Shift+S')}) to save them somewhere else.`,
         });
       } catch {
         store.set({ autosaveError: `Autosave failed: ${errorMessage(e)} Your edits are still open — save the project to keep them.` });
@@ -1878,7 +1879,7 @@ export function closeExport() {
 
 /** 240–480 are GIF sizes; the rest are video sizes (short side in pixels). */
 export type ExportResolution = 'project' | 240 | 320 | 480 | 720 | 1080 | 1440 | 2160;
-export type EncoderChoice = 'auto' | 'software' | 'nvidia' | 'amd' | 'intel';
+export type EncoderChoice = 'auto' | 'software' | 'nvidia' | 'amd' | 'intel' | 'apple';
 
 export interface ExportOptions {
   format: ExportFormat;
@@ -1901,13 +1902,14 @@ const ENCODER_NAMES: Record<Exclude<EncoderChoice, 'auto'>, Record<'h264' | 'hev
   nvidia: { h264: 'h264_nvenc', hevc: 'hevc_nvenc' },
   amd: { h264: 'h264_amf', hevc: 'hevc_amf' },
   intel: { h264: 'h264_qsv', hevc: 'hevc_qsv' },
+  apple: { h264: 'h264_videotoolbox', hevc: 'hevc_videotoolbox' },
 };
 
 /** Concrete FFmpeg encoder for a codec and choice: `auto` prefers a working GPU encoder. */
 export function resolveEncoder(codec: 'h264' | 'hevc', choice: EncoderChoice, support: EncoderSupport | null): string {
   const works = (e: string) => !support || support.video.includes(e);
   if (choice !== 'auto') return ENCODER_NAMES[choice][codec];
-  for (const c of ['nvidia', 'amd', 'intel'] as const) {
+  for (const c of ['nvidia', 'amd', 'intel', 'apple'] as const) {
     const e = ENCODER_NAMES[c][codec];
     if (support?.video.includes(e)) return e;
   }

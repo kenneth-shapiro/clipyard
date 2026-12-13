@@ -18,6 +18,7 @@ import {
   type FrameGeom,
   type VideoLayer,
 } from '../model/composition';
+import { blurContext, canvasFilterSupported, setPreservesPitch } from './canvasCompat';
 import { EffectsRenderer, type LutTable } from './effectsGL';
 import { drawMask, maskKey } from './maskRaster';
 import { drawOverlay, layoutText, type TextLayout } from './textRaster';
@@ -399,7 +400,7 @@ export class PreviewEngine {
       const target = sourceTimeSec(layer, f0, comp.fps);
       e.el.currentTime = target;
       e.el.playbackRate = clampRate(layer.rate);
-      e.el.preservesPitch = audio ? audio.keepPitch : true;
+      setPreservesPitch(e.el, audio ? audio.keepPitch : true);
       this.setGain(e, audio ? audioGain(audio, f0) : 0);
       actives.push(e.el);
       if (!ref) ref = { el: e.el, target, rate: layer.rate };
@@ -517,7 +518,7 @@ export class PreviewEngine {
         }
         const target = sourceTimeSec(layer, f, comp.fps);
         this.setGain(e, audio ? audioGain(audio, f) : 0);
-        el.preservesPitch = audio ? audio.keepPitch : true;
+        setPreservesPitch(el, audio ? audio.keepPitch : true);
         if (el.paused) {
           // Pre-roll was missed (e.g. after a seek): start now, a little ahead to absorb start-up lag.
           el.currentTime = target + this.startLatency * rate;
@@ -779,9 +780,9 @@ export class PreviewEngine {
       const k = Math.min(1, 1024 / Math.max(w, h));
       c.width = Math.max(2, Math.round(w * k));
       c.height = Math.max(2, Math.round(h * k));
-      const cx = c.getContext('2d')!;
-      cx.scale(c.width / w, c.height / h);
-      drawMask(cx, mask, w, h);
+      // drawMask works in its own pixels (it resets the transform), so draw it at the copy's size:
+      // the mask is defined in fractions of the picture, its feather in a fraction of the short side.
+      drawMask(c.getContext('2d')!, mask, c.width, c.height);
       if (this.masks.size > 24) this.masks.clear();
       this.masks.set(key, c);
     }
@@ -811,9 +812,19 @@ export class PreviewEngine {
     a.drawImage(A, 0, m, w + 2 * m, 1, 0, 0, w + 2 * m, m);
     a.drawImage(A, 0, m + h - 1, w + 2 * m, 1, 0, m + h, w + 2 * m, m);
     const b = B.getContext('2d')!;
-    b.filter = `blur(${sigma.toFixed(2)}px)`;
-    b.drawImage(A, 0, 0);
-    b.filter = 'none';
+    if (canvasFilterSupported()) {
+      b.filter = `blur(${sigma.toFixed(2)}px)`;
+      b.drawImage(A, 0, 0);
+      b.filter = 'none';
+    } else {
+      // WebKit ignores ctx.filter: blur the pixels instead (unblurred if the frame can't be read).
+      b.drawImage(A, 0, 0);
+      try {
+        blurContext(b, sigma);
+      } catch {
+        /* tainted frame */
+      }
+    }
     ctx.imageSmoothingQuality = 'low';
     ctx.drawImage(B, m, m, w, h, -g.w / 2, -g.h / 2, g.w, g.h);
     ctx.imageSmoothingQuality = 'high';

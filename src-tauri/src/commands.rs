@@ -578,7 +578,7 @@ pub async fn install_speech(app: AppHandle, job_id: String, model: String) -> Re
     let res = tauri::async_runtime::spawn_blocking(move || {
         let dir = speech_dir(&app2)?;
         let before = speech::status(&dir);
-        let engine_bytes = if before.engine_installed { 0 } else { speech::ENGINE.size };
+        let engine_bytes = if before.engine_installed { 0 } else { speech::engine_download_size() + speech::VAD_MODEL.size };
         let model_bytes = if before.models.iter().any(|s| s.id == m.id && s.installed) { 0 } else { m.download.size };
         let share = engine_bytes as f64 / (engine_bytes + model_bytes).max(1) as f64;
         let mut last = Instant::now();

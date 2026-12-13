@@ -5,6 +5,7 @@
  */
 import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import * as ops from '../model/ops';
+import { defaultFontLabel } from './platform';
 import { textPresetsFor, textPreviewFrames, type TextAnimPreset } from '../model/textAnimations';
 import { DEFAULT_BACKGROUND, DEFAULT_SHADOW, DEFAULT_STROKE, matchesPreset, STYLE_LIMITS, TEXT_PRESETS, type TextPreset } from '../model/textStyle';
 import type { TextAnimations, TextAnimSlot, TextStyle } from '../model/types';
@@ -101,7 +102,7 @@ export function TextBasicPanel({ style, update, idKey }: { style: TextStyle; upd
           Font
         </label>
         <select id={`font-${idKey}`} className="select" value={style.font} onChange={(e) => update('Font', { font: e.target.value }, 'font')} style={{ fontFamily: fontFamily(style.font) }}>
-          <option value="">Segoe UI (default)</option>
+          <option value="">{defaultFontLabel()}</option>
           {style.font && !fonts.includes(style.font) && <option value={style.font}>{style.font} (not installed)</option>}
           {fonts.map((f) => (
             <option key={f} value={f} style={{ fontFamily: fontFamily(f) }}>
